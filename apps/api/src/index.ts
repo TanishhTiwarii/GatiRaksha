@@ -184,6 +184,720 @@ function calculateHaversineKm(lat1: number, lon1: number, lat2: number, lon2: nu
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return Math.round((R * c) * 10) / 10;
 }
+// ============================================================
+// DATASET ROAD-NETWORK FALLBACK ROUTER
+// ============================================================
+//
+// Used only when SERVER_MAPS_API_KEY is unavailable.
+//
+// IMPORTANT:
+// This does NOT invent a straight-line route.
+// It builds a route from the actual road geometries stored
+// in the TrafficStore.
+//
+// Later, Google Routes can replace this fallback completely.
+// ============================================================
+
+type RoutePoint = [number, number];
+
+interface FallbackRoad {
+  id: string;
+  name: string;
+  coordinates: RoutePoint[];
+  startIntersection?: string;
+  endIntersection?: string;
+  isClosed?: boolean;
+}
+
+interface FallbackGraphEdge {
+  road: FallbackRoad;
+  from: string;
+  to: string;
+  distanceKm: number;
+}
+
+const normalizeIntersectionName = (
+  value: string | undefined
+): string => {
+  return (value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+};
+
+const calculatePolylineDistanceKm = (
+  coordinates: RoutePoint[]
+): number => {
+  if (!Array.isArray(coordinates) || coordinates.length < 2) {
+    return 0;
+  }
+
+  let total = 0;
+
+  for (let i = 0; i < coordinates.length - 1; i += 1) {
+    total += calculateHaversineKm(
+      coordinates[i][0],
+      coordinates[i][1],
+      coordinates[i + 1][0],
+      coordinates[i + 1][1]
+    );
+  }
+
+  return total;
+};
+
+const distanceBetweenPointsKm = (
+  a: RoutePoint,
+  b: RoutePoint
+): number => {
+  return calculateHaversineKm(
+    a[0],
+    a[1],
+    b[0],
+    b[1]
+  );
+};
+
+const getRoadEndpointDistanceToPointKm = (
+  road: FallbackRoad,
+  point: RoutePoint
+): number => {
+  if (
+    !Array.isArray(road.coordinates) ||
+    road.coordinates.length < 2
+  ) {
+    return Infinity;
+  }
+
+  const first =
+    road.coordinates[0];
+
+  const last =
+    road.coordinates[
+      road.coordinates.length - 1
+    ];
+
+  return Math.min(
+    distanceBetweenPointsKm(first, point),
+    distanceBetweenPointsKm(last, point)
+  );
+};
+
+const getRoadEndpointNode = (
+  road: FallbackRoad,
+  point: RoutePoint
+): string | null => {
+  if (
+    !Array.isArray(road.coordinates) ||
+    road.coordinates.length < 2
+  ) {
+    return null;
+  }
+
+  const first =
+    road.coordinates[0];
+
+  const last =
+    road.coordinates[
+      road.coordinates.length - 1
+    ];
+
+  const firstDistance =
+    distanceBetweenPointsKm(
+      first,
+      point
+    );
+
+  const lastDistance =
+    distanceBetweenPointsKm(
+      last,
+      point
+    );
+
+  if (firstDistance <= lastDistance) {
+    return normalizeIntersectionName(
+      road.startIntersection
+    );
+  }
+
+  return normalizeIntersectionName(
+    road.endIntersection
+  );
+};
+
+const buildFallbackRoadGraph = (
+  roads: FallbackRoad[]
+): Map<string, FallbackGraphEdge[]> => {
+  const graph =
+    new Map<
+      string,
+      FallbackGraphEdge[]
+    >();
+
+  const addEdge = (
+    from: string,
+    edge: FallbackGraphEdge
+  ) => {
+    if (!from) {
+      return;
+    }
+
+    const existing =
+      graph.get(from) || [];
+
+    existing.push(edge);
+
+    graph.set(
+      from,
+      existing
+    );
+  };
+
+  for (const road of roads) {
+    if (
+      !road ||
+      !road.id ||
+      road.isClosed ||
+      !Array.isArray(road.coordinates) ||
+      road.coordinates.length < 2
+    ) {
+      continue;
+    }
+
+    const from =
+      normalizeIntersectionName(
+        road.startIntersection
+      );
+
+    const to =
+      normalizeIntersectionName(
+        road.endIntersection
+      );
+
+    if (!from || !to || from === to) {
+      continue;
+    }
+
+    const distanceKm =
+      calculatePolylineDistanceKm(
+        road.coordinates
+      );
+
+    if (
+      !Number.isFinite(distanceKm) ||
+      distanceKm <= 0
+    ) {
+      continue;
+    }
+
+    /*
+     * Treat the road as bidirectional for the fallback.
+     *
+     * The real Google route engine will handle one-way
+     * restrictions later.
+     */
+    addEdge(from, {
+      road,
+      from,
+      to,
+      distanceKm
+    });
+
+    addEdge(to, {
+      road,
+      from: to,
+      to: from,
+      distanceKm
+    });
+  }
+
+  return graph;
+};
+
+const findNearestRoadToPoint = (
+  roads: FallbackRoad[],
+  point: RoutePoint
+): FallbackRoad | null => {
+  let nearest: FallbackRoad | null =
+    null;
+
+  let minimumDistance =
+    Infinity;
+
+  for (const road of roads) {
+    if (
+      !road ||
+      road.isClosed ||
+      !Array.isArray(
+        road.coordinates
+      ) ||
+      road.coordinates.length < 2
+    ) {
+      continue;
+    }
+
+    const distance =
+      getRoadEndpointDistanceToPointKm(
+        road,
+        point
+      );
+
+    if (
+      distance <
+      minimumDistance
+    ) {
+      minimumDistance =
+        distance;
+      nearest = road;
+    }
+  }
+
+  return nearest;
+};
+
+const findShortestRoadPath = (
+  graph: Map<
+    string,
+    FallbackGraphEdge[]
+  >,
+  startNode: string,
+  endNode: string
+): FallbackGraphEdge[] => {
+  if (
+    !startNode ||
+    !endNode
+  ) {
+    return [];
+  }
+
+  if (
+    startNode === endNode
+  ) {
+    return [];
+  }
+
+  const distances =
+    new Map<string, number>();
+
+  const previous =
+    new Map<
+      string,
+      {
+        node: string;
+        edge: FallbackGraphEdge;
+      }
+    >();
+
+  const unvisited =
+    new Set<string>();
+
+  for (const node of graph.keys()) {
+    distances.set(
+      node,
+      Infinity
+    );
+
+    unvisited.add(node);
+  }
+
+  if (
+    !unvisited.has(startNode) ||
+    !unvisited.has(endNode)
+  ) {
+    return [];
+  }
+
+  distances.set(
+    startNode,
+    0
+  );
+
+  while (
+    unvisited.size > 0
+  ) {
+    let current:
+      | string
+      | null = null;
+
+    let currentDistance =
+      Infinity;
+
+    for (const node of unvisited) {
+      const distance =
+        distances.get(node) ??
+        Infinity;
+
+      if (
+        distance <
+        currentDistance
+      ) {
+        currentDistance =
+          distance;
+        current = node;
+      }
+    }
+
+    if (!current) {
+      break;
+    }
+
+    unvisited.delete(
+      current
+    );
+
+    if (
+      current === endNode
+    ) {
+      break;
+    }
+
+    const edges =
+      graph.get(current) ||
+      [];
+
+    for (const edge of edges) {
+      if (
+        !unvisited.has(
+          edge.to
+        )
+      ) {
+        continue;
+      }
+
+      const newDistance =
+        currentDistance +
+        edge.distanceKm;
+
+      const oldDistance =
+        distances.get(
+          edge.to
+        ) ?? Infinity;
+
+      if (
+        newDistance <
+        oldDistance
+      ) {
+        distances.set(
+          edge.to,
+          newDistance
+        );
+
+        previous.set(
+          edge.to,
+          {
+            node: current,
+            edge
+          }
+        );
+      }
+    }
+  }
+
+  if (
+    !previous.has(endNode)
+  ) {
+    return [];
+  }
+
+  const result:
+    FallbackGraphEdge[] =
+    [];
+
+  let current =
+    endNode;
+
+  while (
+    current !== startNode
+  ) {
+    const previousEntry =
+      previous.get(
+        current
+      );
+
+    if (!previousEntry) {
+      return [];
+    }
+
+    result.unshift(
+      previousEntry.edge
+    );
+
+    current =
+      previousEntry.node;
+  }
+
+  return result;
+};
+
+const buildFallbackNetworkRoute = (
+  origin: string,
+  destination: string
+) => {
+  const originCoords =
+    getHubCoords(origin);
+
+  const destinationCoords =
+    getHubCoords(destination);
+
+  const roads =
+    store
+      .getRoads()
+      .map((road: any) => ({
+        id: road.id,
+        name: road.name,
+        coordinates:
+          Array.isArray(
+            road.coordinates
+          )
+            ? road.coordinates
+            : [],
+        startIntersection:
+          road.startIntersection,
+        endIntersection:
+          road.endIntersection,
+        isClosed:
+          Boolean(
+            road.isClosed
+          )
+      }))
+      .filter(
+        (road: FallbackRoad) =>
+          road.coordinates.length >=
+          2
+      );
+
+  if (!roads.length) {
+    return null;
+  }
+
+  /*
+   * Find the road closest to the origin and destination.
+   */
+  const originRoad =
+    findNearestRoadToPoint(
+      roads,
+      [
+        originCoords.lat,
+        originCoords.lng
+      ]
+    );
+
+  const destinationRoad =
+    findNearestRoadToPoint(
+      roads,
+      [
+        destinationCoords.lat,
+        destinationCoords.lng
+      ]
+    );
+
+  if (
+    !originRoad ||
+    !destinationRoad
+  ) {
+    console.warn(
+      '[Fallback Router] Could not find road connections for:',
+      {
+        origin,
+        destination
+      }
+    );
+
+    return null;
+  }
+
+  const originNode =
+    getRoadEndpointNode(
+      originRoad,
+      [
+        originCoords.lat,
+        originCoords.lng
+      ]
+    );
+
+  const destinationNode =
+    getRoadEndpointNode(
+      destinationRoad,
+      [
+        destinationCoords.lat,
+        destinationCoords.lng
+      ]
+    );
+
+  if (
+    !originNode ||
+    !destinationNode
+  ) {
+    return null;
+  }
+
+  const graph =
+    buildFallbackRoadGraph(
+      roads
+    );
+
+  const roadPath =
+    findShortestRoadPath(
+      graph,
+      originNode,
+      destinationNode
+    );
+
+  if (!roadPath.length) {
+    console.warn(
+      '[Fallback Router] No connected road-network path found:',
+      {
+        origin,
+        destination,
+        originNode,
+        destinationNode
+      }
+    );
+
+    return null;
+  }
+
+  const pathPoints:
+    RoutePoint[] = [];
+
+  /*
+   * Start from the actual origin.
+   */
+  pathPoints.push([
+    originCoords.lat,
+    originCoords.lng
+  ]);
+
+  /*
+   * Add the real road geometries.
+   */
+  for (const edge of roadPath) {
+    const coordinates =
+      edge.road.coordinates;
+
+    if (
+      !coordinates.length
+    ) {
+      continue;
+    }
+
+    /*
+     * Make sure the geometry follows the direction
+     * of travel through the graph.
+     */
+    const roadStart =
+      coordinates[0];
+
+    const roadEnd =
+      coordinates[
+        coordinates.length - 1
+      ];
+
+    const fromNode =
+      normalizeIntersectionName(
+        edge.from
+      );
+
+    const roadStartNode =
+      normalizeIntersectionName(
+        edge.road.startIntersection
+      );
+
+    const roadEndNode =
+      normalizeIntersectionName(
+        edge.road.endIntersection
+      );
+
+    let ordered =
+      coordinates;
+
+    if (
+      fromNode ===
+      roadEndNode &&
+      fromNode !==
+      roadStartNode
+    ) {
+      ordered =
+        [...coordinates].reverse();
+    }
+
+    /*
+     * Avoid duplicate points where two roads meet.
+     */
+    for (
+      const point of ordered
+    ) {
+      const last =
+        pathPoints[
+          pathPoints.length - 1
+        ];
+
+      if (
+        !last ||
+        last[0] !== point[0] ||
+        last[1] !== point[1]
+      ) {
+        pathPoints.push(
+          point
+        );
+      }
+    }
+  }
+
+  /*
+   * End at the actual destination.
+   */
+  const lastPoint =
+    pathPoints[
+      pathPoints.length - 1
+    ];
+
+  if (
+    !lastPoint ||
+    lastPoint[0] !==
+      destinationCoords.lat ||
+    lastPoint[1] !==
+      destinationCoords.lng
+  ) {
+    pathPoints.push([
+      destinationCoords.lat,
+      destinationCoords.lng
+    ]);
+  }
+
+  const distanceKm =
+    Math.max(
+      1.0,
+      Math.round(
+        calculatePolylineDistanceKm(
+          pathPoints
+        ) * 10
+      ) / 10
+    );
+
+  const durationMins =
+    Math.max(
+      5,
+      Math.round(
+        distanceKm * 2.4
+      )
+    );
+
+  const durationTrafficMins =
+    Math.round(
+      durationMins * 1.3
+    );
+
+  return {
+    originCoords,
+    destinationCoords,
+    distanceKm,
+    durationMins,
+    durationTrafficMins,
+    pathPoints,
+    roadPath
+  };
+};
 
 app.get('/api/directions', async (req: Request, res: Response) => {
   const origin = req.query.origin as string;

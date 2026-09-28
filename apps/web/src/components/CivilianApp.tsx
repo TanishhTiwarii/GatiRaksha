@@ -46,155 +46,1027 @@ interface CivilianAppProps {
   constructions?: any[];
 }
 
-export const CivilianApp: React.FC<CivilianAppProps> = ({
+/*
+ * ============================================================
+ * ROUTE-AWARE ROAD CLOSURE ENGINE
+ * ============================================================
+ *
+ * IMPORTANT:
+ *
+ * A road closure must NOT automatically alert every civilian.
+ *
+ * The civilian receives the socket event, but this component
+ * decides whether the closed road actually intersects the
+ * user's ACTIVE route.
+ *
+ * The old implementation used a 450m corridor and accepted
+ * ONE nearby point as enough evidence.
+ *
+ * That was too permissive and could classify unrelated roads
+ * such as Airport Road / Super Corridor as route-affecting.
+ *
+ * The new implementation:
+ *
+ * 1. Uses a much smaller geographic tolerance.
+ * 2. Samples the road geometry.
+ * 3. Requires meaningful proximity rather than one isolated
+ *    coordinate.
+ * 4. Checks both road -> route and route -> road geometry.
+ * 5. Fails CLOSED when route geometry is unavailable.
+ *
+ * Later, when Google Routes is enabled, the same function can
+ * consume the real Google route polyline.
+ */
+
+type LatLngPoint = [number, number];
+
+/*
+ * Conservative threshold.
+ *
+ * 450m was causing false positives.
+ * 100m is much closer to an actual road corridor.
+ */
+const ROUTE_RELEVANCE_THRESHOLD_METERS = 100;
+
+/*
+ * For a road to be considered relevant, we want more than
+ * one isolated coordinate to be near the route.
+ */
+const MIN_CLOSE_GEOMETRY_POINTS = 2;
+
+const toRadians = (value: number) =>
+  (value * Math.PI) / 180;
+
+const haversineDistanceMeters = (
+  a: LatLngPoint,
+  b: LatLngPoint
+) => {
+  const earthRadiusMeters = 6371000;
+
+  const lat1 = toRadians(a[0]);
+  const lat2 = toRadians(b[0]);
+
+  const deltaLat = toRadians(
+    b[0] - a[0]
+  );
+
+  const deltaLng = toRadians(
+    b[1] - a[1]
+  );
+
+  const sinLat =
+    Math.sin(deltaLat / 2);
+
+  const sinLng =
+    Math.sin(deltaLng / 2);
+
+  const value =
+    sinLat * sinLat +
+    Math.cos(lat1) *
+      Math.cos(lat2) *
+      sinLng *
+      sinLng;
+
+  return (
+    2 *
+    earthRadiusMeters *
+    Math.atan2(
+      Math.sqrt(value),
+      Math.sqrt(1 - value)
+    )
+  );
+};
+
+/*
+ * Geographic point -> line segment distance.
+ */
+const pointToSegmentDistanceMeters = (
+  point: LatLngPoint,
+  segmentStart: LatLngPoint,
+  segmentEnd: LatLngPoint
+) => {
+  const referenceLat =
+    toRadians(point[0]);
+
+  const metersPerDegreeLat = 111320;
+
+  const metersPerDegreeLng =
+    111320 *
+    Math.cos(referenceLat);
+
+  const px =
+    (point[1] - segmentStart[1]) *
+    metersPerDegreeLng;
+
+  const py =
+    (point[0] - segmentStart[0]) *
+    metersPerDegreeLat;
+
+  const sx = 0;
+  const sy = 0;
+
+  const ex =
+    (segmentEnd[1] -
+      segmentStart[1]) *
+    metersPerDegreeLng;
+
+  const ey =
+    (segmentEnd[0] -
+      segmentStart[0]) *
+    metersPerDegreeLat;
+
+  const dx = ex - sx;
+  const dy = ey - sy;
+
+  const segmentLengthSquared =
+    dx * dx + dy * dy;
+
+  if (segmentLengthSquared === 0) {
+    return Math.sqrt(
+      px * px + py * py
+    );
+  }
+
+  const projection =
+    Math.max(
+      0,
+      Math.min(
+        1,
+        ((px - sx) * dx +
+          (py - sy) * dy) /
+          segmentLengthSquared
+      )
+    );
+
+  const closestX =
+    sx + projection * dx;
+
+  const closestY =
+    sy + projection * dy;
+
+  return Math.sqrt(
+    (px - closestX) *
+      (px - closestX) +
+      (py - closestY) *
+      (py - closestY)
+  );
+};
+
+/*
+ * Distance from one point to an entire polyline.
+ */
+const pointToPolylineDistanceMeters = (
+  point: LatLngPoint,
+  polyline: LatLngPoint[]
+) => {
+  if (!polyline.length) {
+    return Infinity;
+  }
+
+  if (polyline.length === 1) {
+    return haversineDistanceMeters(
+      point,
+      polyline[0]
+    );
+  }
+
+  let minimum =
+    Infinity;
+
+  for (
+    let i = 0;
+    i < polyline.length - 1;
+    i += 1
+  ) {
+    const distance =
+      pointToSegmentDistanceMeters(
+        point,
+        polyline[i],
+        polyline[i + 1]
+      );
+
+    if (distance < minimum) {
+      minimum = distance;
+    }
+  }
+
+  return minimum;
+};
+
+/*
+ * Google encoded polyline decoder.
+ */
+const decodeGooglePolyline = (
+  encoded: string
+): LatLngPoint[] => {
+  const points: LatLngPoint[] = [];
+
+  let index = 0;
+  let lat = 0;
+  let lng = 0;
+
+  while (
+    index <
+    encoded.length
+  ) {
+    let shift = 0;
+    let result = 0;
+    let byte = 0;
+
+    do {
+      byte =
+        encoded.charCodeAt(
+          index++
+        ) - 63;
+
+      result |=
+        (byte & 0x1f) << shift;
+
+      shift += 5;
+    } while (byte >= 0x20);
+
+    const latitudeChange =
+      result & 1
+        ? ~(result >> 1)
+        : result >> 1;
+
+    lat += latitudeChange;
+
+    shift = 0;
+    result = 0;
+
+    do {
+      byte =
+        encoded.charCodeAt(
+          index++
+        ) - 63;
+
+      result |=
+        (byte & 0x1f) << shift;
+
+      shift += 5;
+    } while (byte >= 0x20);
+
+    const longitudeChange =
+      result & 1
+        ? ~(result >> 1)
+        : result >> 1;
+
+    lng += longitudeChange;
+
+    points.push([
+      lat / 1e5,
+      lng / 1e5
+    ]);
+  }
+
+  return points;
+};
+
+/*
+ * Extract route geometry from all supported formats.
+ */
+const extractRoutePoints = (
+  directionsData: any
+): LatLngPoint[] => {
+  const route =
+    directionsData?.routes?.[0] ||
+    directionsData;
+
+  if (!route) {
+    return [];
+  }
+
+  /*
+   * Current GatiRaksha fallback route.
+   */
+  if (
+    Array.isArray(
+      route.pathPoints
+    ) &&
+    route.pathPoints.length >= 2
+  ) {
+    return route.pathPoints;
+  }
+
+  /*
+   * Direct pathPoints response.
+   */
+  if (
+    Array.isArray(
+      directionsData?.pathPoints
+    ) &&
+    directionsData.pathPoints.length >=
+      2
+  ) {
+    return directionsData.pathPoints;
+  }
+
+  /*
+   * Legacy Google Directions response.
+   */
+  const decodedPoints: LatLngPoint[] =
+    [];
+
+  const legs = Array.isArray(
+    route.legs
+  )
+    ? route.legs
+    : [];
+
+  legs.forEach((leg: any) => {
+    const steps = Array.isArray(
+      leg?.steps
+    )
+      ? leg.steps
+      : [];
+
+    steps.forEach((step: any) => {
+      const encoded =
+        step?.polyline?.points;
+
+      if (!encoded) {
+        return;
+      }
+
+      const stepPoints =
+        decodeGooglePolyline(
+          encoded
+        );
+
+      decodedPoints.push(
+        ...stepPoints
+      );
+    });
+  });
+
+  /*
+   * Also support modern Google route-level
+   * encoded polyline structures.
+   */
+  const routeEncoded =
+    route?.polyline
+      ?.encodedPolyline;
+
+  if (
+    decodedPoints.length === 0 &&
+    routeEncoded
+  ) {
+    return decodeGooglePolyline(
+      routeEncoded
+    );
+  }
+
+  return decodedPoints;
+};
+
+/*
+ * Sample points along each road segment.
+ *
+ * This prevents a single isolated road coordinate from
+ * triggering a false route match.
+ */
+const sampleRoadPolyline = (
+  roadPoints: LatLngPoint[]
+): LatLngPoint[] => {
+  if (
+    roadPoints.length <= 1
+  ) {
+    return roadPoints;
+  }
+
+  const samples: LatLngPoint[] =
+    [];
+
+  for (
+    let i = 0;
+    i < roadPoints.length - 1;
+    i += 1
+  ) {
+    const start =
+      roadPoints[i];
+
+    const end =
+      roadPoints[i + 1];
+
+    const segmentLength =
+      haversineDistanceMeters(
+        start,
+        end
+      );
+
+    /*
+     * Approximately one sample every 50m,
+     * with at least 3 samples per segment.
+     */
+    const sampleCount =
+      Math.max(
+        3,
+        Math.ceil(
+          segmentLength / 50
+        )
+      );
+
+    for (
+      let j = 0;
+      j < sampleCount;
+      j += 1
+    ) {
+      const ratio =
+        j /
+        (sampleCount - 1);
+
+      samples.push([
+        start[0] +
+          (end[0] - start[0]) *
+            ratio,
+        start[1] +
+          (end[1] - start[1]) *
+            ratio
+      ]);
+    }
+  }
+
+  return samples;
+};
+
+/*
+ * Count how much of a road lies close to the route.
+ */
+const countRoadSamplesNearRoute = (
+  roadPoints: LatLngPoint[],
+  routePoints: LatLngPoint[]
+) => {
+  const samples =
+    sampleRoadPolyline(
+      roadPoints
+    );
+
+  let count = 0;
+
+  for (const sample of samples) {
+    const distance =
+      pointToPolylineDistanceMeters(
+        sample,
+        routePoints
+      );
+
+    if (
+      distance <=
+      ROUTE_RELEVANCE_THRESHOLD_METERS
+    ) {
+      count += 1;
+    }
+  }
+
+  return count;
+};
+
+/*
+ * Count how much of the active route passes close to
+ * the closed road.
+ */
+const countRoutePointsNearRoad = (
+  roadPoints: LatLngPoint[],
+  routePoints: LatLngPoint[]
+) => {
+  let count = 0;
+
+  for (
+    const routePoint of routePoints
+  ) {
+    const distance =
+      pointToPolylineDistanceMeters(
+        routePoint,
+        roadPoints
+      );
+
+    if (
+      distance <=
+      ROUTE_RELEVANCE_THRESHOLD_METERS
+    ) {
+      count += 1;
+    }
+  }
+
+  return count;
+};
+
+/*
+ * ============================================================
+ * FINAL ROUTE RELEVANCE DECISION
+ * ============================================================
+ */
+const roadAffectsActiveRoute = (
+  road: RoadSegment | undefined,
+  directionsData: any
+) => {
+  /*
+   * ============================================================
+   * SAFETY RULE
+   * ============================================================
+   *
+   * A road is considered route-affecting only when:
+   *
+   * 1. The active route has valid geometry.
+   * 2. The closed road has valid geometry.
+   * 3. The two geometries are actually touching or extremely
+   *    close to each other.
+   *
+   * We intentionally avoid a large proximity radius because
+   * nearby roads/intersections must NOT trigger a false alert.
+   */
+
+  if (
+    !road ||
+    !Array.isArray(road.coordinates) ||
+    road.coordinates.length < 2
+  ) {
+    console.log(
+      'GatiRaksha: Route-impact check failed because closed road geometry is unavailable.',
+      {
+        roadId: road?.id,
+        roadName: road?.name
+      }
+    );
+
+    return false;
+  }
+
+  const routePoints =
+    extractRoutePoints(directionsData);
+
+  /*
+   * No route geometry = never guess.
+   */
+  if (routePoints.length < 2) {
+    console.log(
+      'GatiRaksha: Route-impact check failed because active route geometry is unavailable.',
+      {
+        roadId: road.id,
+        roadName: road.name
+      }
+    );
+
+    return false;
+  }
+
+  const roadPoints =
+    road.coordinates;
+
+  /*
+   * ============================================================
+   * STEP 1 — FIND MINIMUM ROAD → ROUTE DISTANCE
+   * ============================================================
+   */
+
+  let minimumRoadToRouteDistance =
+    Infinity;
+
+  for (
+    const roadPoint of sampleRoadPolyline(
+      roadPoints
+    )
+  ) {
+    const distance =
+      pointToPolylineDistanceMeters(
+        roadPoint,
+        routePoints
+      );
+
+    if (
+      distance <
+      minimumRoadToRouteDistance
+    ) {
+      minimumRoadToRouteDistance =
+        distance;
+    }
+  }
+
+  /*
+   * ============================================================
+   * STEP 2 — EXACT / VERY CLOSE GEOMETRY MATCH
+   * ============================================================
+   *
+   * This is important for roads such as AB Road.
+   *
+   * AB Road contains:
+   *
+   * [22.7533, 75.8937]
+   *
+   * and the active route also contains:
+   *
+   * [22.7533, 75.8937]
+   *
+   * Therefore the road is directly connected to the route.
+   *
+   * We use a SMALL threshold here so that unrelated roads
+   * such as Airport Road do not get accepted simply because
+   * they are somewhere near the route.
+   */
+
+  const EXACT_ROUTE_MATCH_THRESHOLD_METERS = 15;
+
+  let exactGeometryMatch = false;
+
+  for (
+    const roadPoint of roadPoints
+  ) {
+    const distance =
+      pointToPolylineDistanceMeters(
+        roadPoint,
+        routePoints
+      );
+
+    if (
+      distance <=
+      EXACT_ROUTE_MATCH_THRESHOLD_METERS
+    ) {
+      exactGeometryMatch = true;
+      break;
+    }
+  }
+
+  if (exactGeometryMatch) {
+    console.log(
+      'GatiRaksha: Road confirmed as route-affecting by direct geometry match.',
+      {
+        roadId: road.id,
+        roadName: road.name,
+        minimumDistanceMeters:
+          Math.round(
+            minimumRoadToRouteDistance
+          )
+      }
+    );
+
+    return true;
+  }
+
+  /*
+   * ============================================================
+   * STEP 3 — STANDARD PROXIMITY CHECK
+   * ============================================================
+   *
+   * If there is no direct geometry match, use the existing
+   * two-way geometry check.
+   */
+
+  if (
+    minimumRoadToRouteDistance >
+    ROUTE_RELEVANCE_THRESHOLD_METERS
+  ) {
+    console.log(
+      'GatiRaksha: Road rejected because it is too far from the active route.',
+      {
+        roadId: road.id,
+        roadName: road.name,
+        minimumDistanceMeters:
+          Math.round(
+            minimumRoadToRouteDistance
+          )
+      }
+    );
+
+    return false;
+  }
+
+  const roadSamplesNearRoute =
+    countRoadSamplesNearRoute(
+      roadPoints,
+      routePoints
+    );
+
+  const routePointsNearRoad =
+    countRoutePointsNearRoad(
+      roadPoints,
+      routePoints
+    );
+
+  /*
+   * ============================================================
+   * STEP 4 — STRONG GEOMETRY MATCH
+   * ============================================================
+   */
+
+  if (
+    roadSamplesNearRoute >=
+      MIN_CLOSE_GEOMETRY_POINTS &&
+    routePointsNearRoad >=
+      MIN_CLOSE_GEOMETRY_POINTS
+  ) {
+    console.log(
+      'GatiRaksha: Road confirmed as route-affecting.',
+      {
+        roadId: road.id,
+        roadName: road.name,
+        minimumDistanceMeters:
+          Math.round(
+            minimumRoadToRouteDistance
+          ),
+        roadSamplesNearRoute,
+        routePointsNearRoad
+      }
+    );
+
+    return true;
+  }
+
+  /*
+   * ============================================================
+   * NOT RELEVANT
+   * ============================================================
+   */
+
+  console.log(
+    'GatiRaksha: Road is NOT route-affecting.',
+    {
+      roadId: road.id,
+      roadName: road.name,
+      minimumDistanceMeters:
+        Math.round(
+          minimumRoadToRouteDistance
+        ),
+      roadSamplesNearRoute,
+      routePointsNearRoad
+    }
+  );
+
+  return false;
+};
+export const CivilianApp: React.FC<
+  CivilianAppProps
+> = ({
   roads,
   incidents,
   notifications,
   junctions = [],
   constructions = []
 }) => {
-  const { user, logout } = useAuth();
+  const { user, logout } =
+    useAuth();
 
-  const [origin, setOrigin] = useState('Vijay Nagar Square');
-  const [destination, setDestination] = useState(
+  const [origin, setOrigin] =
+    useState(
+      'Vijay Nagar Square'
+    );
+
+  const [
+    destination,
+    setDestination
+  ] = useState(
     'Rajwada City Center'
   );
 
-  const [showOriginSuggestions, setShowOriginSuggestions] =
-    useState(false);
-  const [showDestSuggestions, setShowDestSuggestions] =
-    useState(false);
+  const [
+    showOriginSuggestions,
+    setShowOriginSuggestions
+  ] = useState(false);
 
-  const [autoRerouteEnabled, setAutoRerouteEnabled] =
-    useState(true);
+  const [
+    showDestSuggestions,
+    setShowDestSuggestions
+  ] = useState(false);
 
-  const [activeAlert, setActiveAlert] =
-    useState<SystemNotification | null>(null);
+  const [
+    autoRerouteEnabled,
+    setAutoRerouteEnabled
+  ] = useState(true);
 
-  const [toastBanner, setToastBanner] =
-    useState<string | null>(null);
+  const [
+    activeAlert,
+    setActiveAlert
+  ] =
+    useState<SystemNotification | null>(
+      null
+    );
 
-  const [showRerouteModal, setShowRerouteModal] =
-    useState(false);
+  const [
+    toastBanner,
+    setToastBanner
+  ] =
+    useState<string | null>(
+      null
+    );
 
-  const [routeSwitched, setRouteSwitched] =
-    useState(false);
+  const [
+    showRerouteModal,
+    setShowRerouteModal
+  ] = useState(false);
 
-  /*
-   * Dynamic real-time alert information.
-   */
-  const [alertRoadName, setAlertRoadName] =
-    useState<string | null>(null);
+  const [
+    routeSwitched,
+    setRouteSwitched
+  ] = useState(false);
 
-  const [alertReason, setAlertReason] =
-    useState<string | null>(null);
+  const [
+    alertRoadName,
+    setAlertRoadName
+  ] =
+    useState<string | null>(
+      null
+    );
 
-  const [alertTitle, setAlertTitle] =
-    useState('ROAD CLOSURE ALERT');
+  const [
+    alertReason,
+    setAlertReason
+  ] =
+    useState<string | null>(
+      null
+    );
 
-  const [alertMessage, setAlertMessage] = useState(
+  const [
+    alertTitle,
+    setAlertTitle
+  ] = useState(
+    'ROAD CLOSURE ALERT'
+  );
+
+  const [
+    alertMessage,
+    setAlertMessage
+  ] = useState(
     'Authorities have reported a road closure affecting your route.'
   );
 
-  const [showReportModal, setShowReportModal] =
-    useState(false);
+  const [
+    showReportModal,
+    setShowReportModal
+  ] = useState(false);
 
-  const [reportType, setReportType] =
+  const [
+    reportType,
+    setReportType
+  ] =
     useState('ACCIDENT');
 
-  const [reportDesc, setReportDesc] =
-    useState('');
+  const [
+    reportDesc,
+    setReportDesc
+  ] = useState('');
 
-  const [reportSubmittedSuccess, setReportSubmittedSuccess] =
-    useState(false);
+  const [
+    reportSubmittedSuccess,
+    setReportSubmittedSuccess
+  ] = useState(false);
 
-  // Live Synchronized State
-  const [liveRoads, setLiveRoads] =
-    useState<RoadSegment[]>(roads);
-
-  const [liveIncidents, setLiveIncidents] =
-    useState<Incident[]>(incidents);
-
-  const [liveNotifications, setLiveNotifications] =
-    useState<SystemNotification[]>(notifications);
-
-  /*
-   * Socket.IO connection status.
-   * Uses the existing shared Socket.IO connection.
-   */
-  const [socketStatus, setSocketStatus] =
-    useState<'connected' | 'reconnecting' | 'disconnected'>(
-      'disconnected'
+  const [
+    liveRoads,
+    setLiveRoads
+  ] =
+    useState<RoadSegment[]>(
+      roads
     );
 
+  const [
+    liveIncidents,
+    setLiveIncidents
+  ] =
+    useState<Incident[]>(
+      incidents
+    );
+
+  const [
+    liveNotifications,
+    setLiveNotifications
+  ] =
+    useState<
+      SystemNotification[]
+    >(notifications);
+
+  const [
+    socketStatus,
+    setSocketStatus
+  ] = useState<
+    'connected' |
+    'reconnecting' |
+    'disconnected'
+  >('disconnected');
+
   /*
-   * Keep latest Auto Reroute setting available to
-   * Socket.IO listeners.
+   * ============================================================
+   * IMPORTANT REFS
+   * ============================================================
+   *
+   * Socket.IO listeners are created once.
+   *
+   * React state captured by a [] effect can therefore become
+   * stale.
+   *
+   * These refs always contain the latest values.
    */
+
+  const liveRoadsRef =
+    useRef<RoadSegment[]>(
+      roads
+    );
+
+  const activeDirectionsRef =
+    useRef<any>(null);
+
+  const originRef =
+    useRef(origin);
+
+  const destinationRef =
+    useRef(destination);
+
   const autoRerouteRef =
     useRef(autoRerouteEnabled);
 
-  /*
-   * Prevent duplicate alerts because backend can send:
-   *
-   * road.closed
-   * alert.broadcast
-   */
   const lastRealtimeAlertRef =
-    useRef<string | null>(null);
+    useRef<string | null>(
+      null
+    );
 
   useEffect(() => {
     autoRerouteRef.current =
       autoRerouteEnabled;
-  }, [autoRerouteEnabled]);
+  }, [
+    autoRerouteEnabled
+  ]);
+
+  useEffect(() => {
+    originRef.current =
+      origin;
+  }, [origin]);
+
+  useEffect(() => {
+    destinationRef.current =
+      destination;
+  }, [
+    destination
+  ]);
+
+  useEffect(() => {
+    liveRoadsRef.current =
+      liveRoads;
+  }, [liveRoads]);
 
   /*
    * ============================================================
-   * SOCKET.IO CONNECTION STATUS
+   * SOCKET CONNECTION STATUS
    * ============================================================
-   *
-   * Uses the same shared Socket.IO connection as the
-   * existing real-time Admin -> Civilian system.
    */
   useEffect(() => {
-    const socket = ApiService.getSocket();
+    const socket =
+      ApiService.getSocket();
 
     const handleConnect = () => {
-      setSocketStatus('connected');
-    };
-
-    const handleDisconnect = () => {
       setSocketStatus(
-        socket.active
-          ? 'reconnecting'
-          : 'disconnected'
+        'connected'
       );
     };
 
-    const handleConnectError = () => {
-      setSocketStatus('reconnecting');
+    const handleDisconnect =
+      () => {
+        setSocketStatus(
+          socket.active
+            ? 'reconnecting'
+            : 'disconnected'
+        );
     };
 
-    const handleReconnectAttempt = () => {
-      setSocketStatus('reconnecting');
-    };
+    const handleConnectError =
+      () => {
+        setSocketStatus(
+          'reconnecting'
+        );
+      };
 
-    const handleReconnectFailed = () => {
-      setSocketStatus('disconnected');
-    };
+    const handleReconnectAttempt =
+      () => {
+        setSocketStatus(
+          'reconnecting'
+        );
+      };
 
-    /*
-     * Set the initial state immediately.
-     */
+    const handleReconnectFailed =
+      () => {
+        setSocketStatus(
+          'disconnected'
+        );
+      };
+
     setSocketStatus(
       socket.connected
         ? 'connected'
         : 'reconnecting'
     );
 
-    socket.on('connect', handleConnect);
-    socket.on('disconnect', handleDisconnect);
-    socket.on('connect_error', handleConnectError);
+    socket.on(
+      'connect',
+      handleConnect
+    );
+
+    socket.on(
+      'disconnect',
+      handleDisconnect
+    );
+
+    socket.on(
+      'connect_error',
+      handleConnectError
+    );
 
     socket.io.on(
       'reconnect_attempt',
@@ -207,8 +1079,16 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
     );
 
     return () => {
-      socket.off('connect', handleConnect);
-      socket.off('disconnect', handleDisconnect);
+      socket.off(
+        'connect',
+        handleConnect
+      );
+
+      socket.off(
+        'disconnect',
+        handleDisconnect
+      );
+
       socket.off(
         'connect_error',
         handleConnectError
@@ -228,91 +1108,165 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
   useEffect(() => {
     setLiveRoads(roads);
-    setLiveIncidents(incidents);
-    setLiveNotifications(notifications);
-  }, [roads, incidents, notifications]);
+    liveRoadsRef.current =
+      roads;
 
-  // Route Planner & Directions State
-  const [directionsData, setDirectionsData] =
+    setLiveIncidents(
+      incidents
+    );
+
+    setLiveNotifications(
+      notifications
+    );
+  }, [
+    roads,
+    incidents,
+    notifications
+  ]);
+
+  /*
+   * ============================================================
+   * ROUTE PLANNER
+   * ============================================================
+   */
+
+  const [
+    directionsData,
+    setDirectionsData
+  ] =
     useState<any>(null);
 
-  const [directionsError, setDirectionsError] =
-    useState<string | null>(null);
+  const [
+    directionsError,
+    setDirectionsError
+  ] =
+    useState<string | null>(
+      null
+    );
 
-  const [loadingDirections, setLoadingDirections] =
+  const [
+    loadingDirections,
+    setLoadingDirections
+  ] =
     useState(false);
 
-  const fetchDirectionsRoute = async (
-    origStr: string,
-    destStr: string
-  ) => {
-    if (!origStr || !destStr) return;
+  const fetchDirectionsRoute =
+    async (
+      origStr: string,
+      destStr: string
+    ) => {
+      if (
+        !origStr ||
+        !destStr
+      ) {
+        return;
+      }
 
-    setLoadingDirections(true);
-    setDirectionsError(null);
-
-    try {
-      const data =
-        await ApiService.getDirections(
-          origStr,
-          destStr
-        );
-
-      setDirectionsData(data);
-    } catch (err: any) {
-      console.error(
-        'Failed to fetch directions route:',
-        err
+      setLoadingDirections(
+        true
       );
 
       setDirectionsError(
-        err.message ||
-          'Failed to query directions engine'
+        null
       );
 
-      setDirectionsData(null);
-    } finally {
-      setLoadingDirections(false);
-    }
-  };
+      try {
+        const data =
+          await ApiService.getDirections(
+            origStr,
+            destStr
+          );
 
-  const refreshLiveData = async () => {
-    try {
-      const data =
-        await ApiService.getLiveTraffic();
-
-      if (data.roads) {
-        setLiveRoads(data.roads);
-      }
-
-      if (data.incidents) {
-        setLiveIncidents(data.incidents);
-      }
-
-      const notifRes =
-        await fetch(
-          `${API_BASE}/notifications`
+        setDirectionsData(
+          data
         );
 
-      if (notifRes.ok) {
-        const notifData =
-          await notifRes.json();
+        activeDirectionsRef.current =
+          data;
 
-        if (notifData.notifications) {
-          setLiveNotifications(
-            notifData.notifications
+        console.log(
+          'GatiRaksha: Active route updated',
+          {
+            origin:
+              origStr,
+            destination:
+              destStr,
+            routePoints:
+              extractRoutePoints(
+                data
+              )
+          }
+        );
+      } catch (err: any) {
+        console.error(
+          'Failed to fetch directions route:',
+          err
+        );
+
+        setDirectionsError(
+          err.message ||
+            'Failed to query directions engine'
+        );
+
+        setDirectionsData(
+          null
+        );
+
+        activeDirectionsRef.current =
+          null;
+      } finally {
+        setLoadingDirections(
+          false
+        );
+      }
+    };
+
+  const refreshLiveData =
+    async () => {
+      try {
+        const data =
+          await ApiService.getLiveTraffic();
+
+        if (data.roads) {
+          liveRoadsRef.current =
+            data.roads;
+
+          setLiveRoads(
+            data.roads
           );
         }
-      }
-    } catch (err) {
-      console.error(
-        'Error refreshing live traffic data:',
-        err
-      );
-    }
-  };
 
-  // Initial Route Fetch & Backup Live Sync Polling
+        if (data.incidents) {
+          setLiveIncidents(
+            data.incidents
+          );
+        }
+
+        const notifRes =
+          await fetch(
+            `${API_BASE}/notifications`
+          );
+
+        if (notifRes.ok) {
+          const notifData =
+            await notifRes.json();
+
+          if (
+            notifData.notifications
+          ) {
+            setLiveNotifications(
+              notifData.notifications
+            );
+          }
+        }
+      } catch (err) {
+        console.error(
+          'Error refreshing live traffic data:',
+          err
+        );
+      }
+    };
+
   useEffect(() => {
     fetchDirectionsRoute(
       origin,
@@ -321,38 +1275,45 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
     refreshLiveData();
 
-    /*
-     * Socket.IO handles immediate alerts.
-     * Polling remains as backup synchronization.
-     */
     const pollInterval =
       setInterval(() => {
         refreshLiveData();
       }, 5000);
 
     return () =>
-      clearInterval(pollInterval);
+      clearInterval(
+        pollInterval
+      );
   }, []);
 
-  const handleRoutePlannerSubmit = (
-    e: React.FormEvent
-  ) => {
-    e.preventDefault();
+  const handleRoutePlannerSubmit =
+    (
+      e: React.FormEvent
+    ) => {
+      e.preventDefault();
 
-    setRouteSwitched(false);
+      setRouteSwitched(
+        false
+      );
 
-    fetchDirectionsRoute(
-      origin,
-      destination
-    );
-  };
+      fetchDirectionsRoute(
+        origin,
+        destination
+      );
+    };
 
   const handleSelectOrigin = (
     hub: string
   ) => {
     setOrigin(hub);
-    setShowOriginSuggestions(false);
-    setRouteSwitched(false);
+
+    setShowOriginSuggestions(
+      false
+    );
+
+    setRouteSwitched(
+      false
+    );
 
     fetchDirectionsRoute(
       hub,
@@ -364,8 +1325,14 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
     hub: string
   ) => {
     setDestination(hub);
-    setShowDestSuggestions(false);
-    setRouteSwitched(false);
+
+    setShowDestSuggestions(
+      false
+    );
+
+    setRouteSwitched(
+      false
+    );
 
     fetchDirectionsRoute(
       origin,
@@ -377,20 +1344,7 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
    * ============================================================
    * REAL-TIME ADMIN -> USER SOCKET.IO SYSTEM
    * ============================================================
-   *
-   * ADMIN DEVICE
-   *      ↓
-   * POST /api/closures
-   *      ↓
-   * RENDER BACKEND
-   *      ↓
-   * Socket.IO
-   *      ↓
-   * USER DEVICE
-   *      ↓
-   * Immediate Alert
    */
-
   useEffect(() => {
     const socket =
       ApiService.getSocket();
@@ -412,9 +1366,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
       alertKey: string;
       shouldReroute?: boolean;
     }) => {
-      /*
-       * Ignore duplicate delivery.
-       */
       if (
         lastRealtimeAlertRef.current ===
         alertKey
@@ -426,14 +1377,23 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
         alertKey;
 
       if (notification) {
-        setActiveAlert(notification);
+        setActiveAlert(
+          notification
+        );
       }
 
-      setAlertTitle(title);
-      setAlertMessage(message);
+      setAlertTitle(
+        title
+      );
+
+      setAlertMessage(
+        message
+      );
+
       setAlertRoadName(
         roadName || null
       );
+
       setAlertReason(
         reason || null
       );
@@ -449,22 +1409,35 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
       );
 
       if (shouldReroute) {
-        setShowRerouteModal(true);
+        setShowRerouteModal(
+          true
+        );
 
-        if (autoRerouteRef.current) {
-          setRouteSwitched(true);
+        if (
+          autoRerouteRef.current
+        ) {
+          setRouteSwitched(
+            true
+          );
         }
       }
     };
 
     /*
-     * Initial synchronization.
+     * ==========================================================
+     * INITIAL SOCKET SYNCHRONIZATION
+     * ==========================================================
      */
     socket.on(
       'traffic.init',
       (data: any) => {
         if (data.roads) {
-          setLiveRoads(data.roads);
+          liveRoadsRef.current =
+            data.roads;
+
+          setLiveRoads(
+            data.roads
+          );
         }
 
         if (data.incidents) {
@@ -473,7 +1446,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
           );
         }
 
-        if (data.notifications) {
+        if (
+          data.notifications
+        ) {
           setLiveNotifications(
             data.notifications
           );
@@ -482,19 +1457,42 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
     );
 
     /*
-     * General traffic updates.
+     * ==========================================================
+     * GENERAL TRAFFIC UPDATE
+     * ==========================================================
      */
     socket.on(
       'traffic.updated',
       (data: any) => {
         if (data.roads) {
-          setLiveRoads(data.roads);
+          liveRoadsRef.current =
+            data.roads;
+
+          setLiveRoads(
+            data.roads
+          );
         }
       }
     );
 
     /*
-     * General alert broadcast.
+     * ==========================================================
+     * GENERAL ALERT BROADCAST
+     * ==========================================================
+     *
+     * CRITICAL CHANGE:
+     *
+     * A road closure already has its own `road.closed` event.
+     *
+     * Therefore a ROAD CLOSED notification is NOT allowed to
+     * independently trigger an alert here.
+     *
+     * Otherwise:
+     *
+     * road.closed -> alert
+     * alert.broadcast -> alert again
+     *
+     * and the second path could bypass route filtering.
      */
     socket.on(
       'alert.broadcast',
@@ -508,22 +1506,110 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
           return;
         }
 
-        const roadName =
+        const roadId =
           notification.affectedRoadId ||
+          '';
+
+        const notificationTitle =
+          (
+            notification.title ||
+            ''
+          ).toUpperCase();
+
+        /*
+         * ROAD CLOSURE ALERTS MUST ONLY BE HANDLED
+         * BY road.closed.
+         */
+        const isRoadClosureNotification =
+          notificationTitle.includes(
+            'ROAD CLOSED'
+          ) ||
+          notificationTitle.includes(
+            'ROAD REOPENED'
+          ) ||
+          notificationTitle.includes(
+            'TRAFFIC DIVERSION APPROVED'
+          );
+
+        if (
+          isRoadClosureNotification
+        ) {
+          console.log(
+            'GatiRaksha: Ignoring duplicate road-closure alert.broadcast. road.closed handles route filtering.',
+            {
+              roadId,
+              title:
+                notification.title
+            }
+          );
+
+          refreshLiveData();
+          return;
+        }
+
+        /*
+         * Other road-specific alerts, such as incidents,
+         * still need route relevance checking.
+         */
+        if (roadId) {
+          const affectedRoad =
+            liveRoadsRef.current.find(
+              (road) =>
+                road.id ===
+                roadId
+            );
+
+          if (!affectedRoad) {
+            console.log(
+              'GatiRaksha: Ignoring road-specific alert because road was not found:',
+              roadId
+            );
+
+            refreshLiveData();
+            return;
+          }
+
+          const affectsCurrentRoute =
+            roadAffectsActiveRoute(
+              affectedRoad,
+              activeDirectionsRef.current
+            );
+
+          console.log(
+            'GatiRaksha alert.broadcast route check:',
+            {
+              roadId,
+              roadName:
+                affectedRoad.name,
+              affectsCurrentRoute,
+              origin:
+                originRef.current,
+              destination:
+                destinationRef.current
+            }
+          );
+
+          if (
+            !affectsCurrentRoute
+          ) {
+            console.log(
+              'GatiRaksha: Ignoring unrelated road alert:',
+              affectedRoad.name
+            );
+
+            refreshLiveData();
+            return;
+          }
+        }
+
+        const roadName =
+          roadId ||
           'Affected corridor';
 
         const alertKey =
           notification.id ||
-          `${notification.title}-${
-            notification.message
-          }-${
-            notification.affectedRoadId ||
-            ''
-          }`;
+          `${notification.title}-${notification.message}-${notification.affectedRoadId || ''}`;
 
-        /*
-         * Avoid duplicate display.
-         */
         if (
           lastRealtimeAlertRef.current ===
           alertKey
@@ -562,9 +1648,11 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
     );
 
     /*
-     * ============================================================
+     * ==========================================================
      * ADMIN CLOSED ROAD
-     * ============================================================
+     * ==========================================================
+     *
+     * THIS IS THE MAIN BUG FIX.
      */
     socket.on(
       'road.closed',
@@ -598,39 +1686,165 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
           `road-closed-${roadId}-${roadName}-${reason}`;
 
         /*
-         * Update road state immediately.
+         * ======================================================
+         * UPDATE THE LIVE ROAD DATA
+         * ======================================================
          */
         if (data?.road) {
+          liveRoadsRef.current =
+            liveRoadsRef.current.map(
+              (road) =>
+                road.id ===
+                data.road.id
+                  ? {
+                      ...road,
+                      ...data.road,
+                      isClosed: true
+                    }
+                  : road
+            );
+
           setLiveRoads(
-            (currentRoads) => {
-              const exists =
-                currentRoads.some(
-                  (road) =>
-                    road.id ===
-                    data.road.id
-                );
-
-              if (!exists) {
-                return currentRoads;
-              }
-
-              return currentRoads.map(
-                (road) =>
-                  road.id ===
-                  data.road.id
-                    ? {
-                        ...road,
-                        ...data.road,
-                        isClosed: true
-                      }
-                    : road
-              );
-            }
+            liveRoadsRef.current
           );
         }
 
+        /*
+         * ======================================================
+         * GET THE ACTUAL CLOSED ROAD
+         * ======================================================
+         */
+        const closedRoad =
+          data?.road ||
+          liveRoadsRef.current.find(
+            (road) =>
+              road.id ===
+              roadId
+          );
+
+        /*
+         * ======================================================
+         * CURRENT ACTIVE ROUTE
+         * ======================================================
+         */
+        const activeRouteData =
+          activeDirectionsRef.current;
+
+        const activeRoutePoints =
+          extractRoutePoints(
+            activeRouteData
+          );
+
+        /*
+         * ======================================================
+         * ROUTE RELEVANCE
+         * ======================================================
+         */
+        const affectsCurrentRoute =
+          roadAffectsActiveRoute(
+            closedRoad,
+            activeRouteData
+          );
+
+        /*
+         * ======================================================
+         * DETAILED DEBUG LOG
+         * ======================================================
+         *
+         * Keep this for the test.
+         */
+        console.log(
+          '================================================'
+        );
+
+        console.log(
+          'GATIRAKSHA ROUTE CLOSURE DEBUG'
+        );
+
+        console.log(
+          'Closed Road ID:',
+          roadId
+        );
+
+        console.log(
+          'Closed Road Name:',
+          roadName
+        );
+
+        console.log(
+          'Closed Road Object:',
+          closedRoad
+        );
+
+        console.log(
+          'Closed Road Coordinates:',
+          closedRoad?.coordinates
+        );
+
+        console.log(
+          'Current Origin:',
+          originRef.current
+        );
+
+        console.log(
+          'Current Destination:',
+          destinationRef.current
+        );
+
+        console.log(
+          'Active Directions Data:',
+          activeRouteData
+        );
+
+        console.log(
+          'Active Route Points:',
+          activeRoutePoints
+        );
+
+        console.log(
+          'AFFECTS CURRENT ROUTE:',
+          affectsCurrentRoute
+        );
+
+        console.log(
+          '================================================'
+        );
+
+        /*
+         * ======================================================
+         * IMPORTANT SAFETY BEHAVIOUR
+         * ======================================================
+         *
+         * If we cannot prove that the road affects the route,
+         * we DO NOT show an alert.
+         */
+        if (
+          !closedRoad ||
+          !affectsCurrentRoute
+        ) {
+          console.log(
+            'GatiRaksha: Closure IGNORED because it does NOT affect the active route:',
+            roadName
+          );
+
+          refreshLiveData();
+
+          return;
+        }
+
+        /*
+         * ======================================================
+         * ROUTE IS ACTUALLY AFFECTED
+         * ======================================================
+         */
+        console.log(
+          'GatiRaksha: Closure DOES affect current route:',
+          roadName
+        );
+
         showRealtimeAlert({
-          title: 'ROAD CLOSED',
+          title:
+            'ROAD CLOSED',
 
           message:
             data?.notification
@@ -653,7 +1867,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
     );
 
     /*
-     * Admin reopened a road.
+     * ==========================================================
+     * ADMIN REOPENED ROAD
+     * ==========================================================
      */
     socket.on(
       'road.opened',
@@ -672,16 +1888,26 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
           `ROAD REOPENED: ${roadName} — ${reason}`
         );
 
-        setActiveAlert(null);
-        setAlertRoadName(null);
-        setAlertReason(null);
+        setActiveAlert(
+          null
+        );
+
+        setAlertRoadName(
+          null
+        );
+
+        setAlertReason(
+          null
+        );
 
         refreshLiveData();
       }
     );
 
     /*
-     * New incident created.
+     * ==========================================================
+     * NEW INCIDENT
+     * ==========================================================
      */
     socket.on(
       'incident.created',
@@ -709,10 +1935,10 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
         const locStr =
           inc.location &&
-          typeof inc.location.lat ===
-            'number' &&
-          typeof inc.location.lng ===
-            'number'
+          typeof inc.location
+            .lat === 'number' &&
+          typeof inc.location
+            .lng === 'number'
             ? ` (${inc.location.lat.toFixed(
                 4
               )}, ${inc.location.lng.toFixed(
@@ -730,11 +1956,43 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
             `${title}-${roadName}`
           }`;
 
+        /*
+         * If the incident is tied to a road, make sure it
+         * actually affects the active route.
+         */
+        if (
+          inc.roadId
+        ) {
+          const incidentRoad =
+            liveRoadsRef.current.find(
+              (road) =>
+                road.id ===
+                inc.roadId
+            );
+
+          if (
+            incidentRoad &&
+            !roadAffectsActiveRoute(
+              incidentRoad,
+              activeDirectionsRef.current
+            )
+          ) {
+            console.log(
+              'GatiRaksha: Ignoring incident outside active route:',
+              incidentRoad.name
+            );
+
+            refreshLiveData();
+            return;
+          }
+        }
+
         showRealtimeAlert({
           title:
             inc.severity ===
               'CRITICAL' ||
-            inc.severity === 'HIGH'
+            inc.severity ===
+              'HIGH'
               ? 'CRITICAL INCIDENT'
               : 'LIVE INCIDENT',
 
@@ -752,7 +2010,8 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
           shouldReroute:
             inc.severity ===
               'CRITICAL' ||
-            inc.severity === 'HIGH'
+            inc.severity ===
+              'HIGH'
         });
 
         refreshLiveData();
@@ -815,63 +2074,100 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
       }
     );
 
-    /*
-     * Cleanup.
-     */
     return () => {
-      socket.off('traffic.init');
-      socket.off('traffic.updated');
-      socket.off('alert.broadcast');
-      socket.off('road.closed');
-      socket.off('road.opened');
-      socket.off('incident.created');
-      socket.off('incident.updated');
-      socket.off('incident.deleted');
+      socket.off(
+        'traffic.init'
+      );
+
+      socket.off(
+        'traffic.updated'
+      );
+
+      socket.off(
+        'alert.broadcast'
+      );
+
+      socket.off(
+        'road.closed'
+      );
+
+      socket.off(
+        'road.opened'
+      );
+
+      socket.off(
+        'incident.created'
+      );
+
+      socket.off(
+        'incident.updated'
+      );
+
+      socket.off(
+        'incident.deleted'
+      );
     };
   }, []);
 
-  const handleReportSubmit = async (
-    e: React.FormEvent
-  ) => {
-    e.preventDefault();
+  /*
+   * ============================================================
+   * CIVILIAN REPORT
+   * ============================================================
+   */
+  const handleReportSubmit =
+    async (
+      e: React.FormEvent
+    ) => {
+      e.preventDefault();
 
-    try {
-      await ApiService.submitCivilianReport(
-        {
-          incidentType: reportType,
+      try {
+        await ApiService.submitCivilianReport(
+          {
+            incidentType:
+              reportType,
 
-          description: reportDesc,
+            description:
+              reportDesc,
 
-          roadName:
-            origin ||
-            'Road Corridor',
+            roadName:
+              origin ||
+              'Road Corridor',
 
-          location: {
-            lat: 22.7420,
-            lng: 75.8900
+            location: {
+              lat: 22.7420,
+              lng: 75.8900
+            }
           }
-        }
-      );
-
-      setReportSubmittedSuccess(
-        true
-      );
-
-      refreshLiveData();
-
-      setTimeout(() => {
-        setReportSubmittedSuccess(
-          false
         );
 
-        setShowReportModal(false);
-        setReportDesc('');
-      }, 2000);
-    } catch (e) {
-      console.error(e);
-    }
-  };
+        setReportSubmittedSuccess(
+          true
+        );
 
+        refreshLiveData();
+
+        setTimeout(() => {
+          setReportSubmittedSuccess(
+            false
+          );
+
+          setShowReportModal(
+            false
+          );
+
+          setReportDesc('');
+        }, 2000);
+      } catch (e) {
+        console.error(e);
+      }
+    };
+
+  /*
+   * Existing temporary alternate route.
+   *
+   * DO NOT treat this as production routing.
+   * Real alternate routes will come from Google Routes.
+   */
   const activeAlternateCoordinates:
     [number, number][] = [
       [22.7533, 75.8937],
@@ -894,12 +2190,10 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
             <div className="flex items-center gap-3 px-4 py-3">
 
-              {/* Alert Icon */}
               <div className="w-9 h-9 rounded-full bg-red-500/15 border border-red-500/40 flex items-center justify-center flex-shrink-0">
                 <AlertTriangle className="w-5 h-5 text-red-400" />
               </div>
 
-              {/* Alert Content */}
               <div className="flex-1 min-w-0">
 
                 <div className="flex items-center gap-2 mb-0.5">
@@ -920,11 +2214,12 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
               </div>
 
-              {/* Close Button */}
               <button
                 type="button"
                 onClick={() =>
-                  setToastBanner(null)
+                  setToastBanner(
+                    null
+                  )
                 }
                 aria-label="Dismiss traffic alert"
                 className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-slate-800 transition flex-shrink-0"
@@ -934,7 +2229,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
             </div>
 
-            {/* Live Indicator */}
             <div className="h-0.5 bg-gradient-to-r from-red-500 via-amber-400 to-red-500" />
 
           </div>
@@ -975,22 +2269,26 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
         <div className="flex items-center space-x-3">
 
-          {/* Socket.IO Connection Status */}
           <div
             className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700"
             title={
-              socketStatus === 'connected'
+              socketStatus ===
+              'connected'
                 ? 'Real-time connection active'
-                : socketStatus === 'reconnecting'
+                : socketStatus ===
+                  'reconnecting'
                 ? 'Trying to reconnect to real-time server'
                 : 'Real-time connection unavailable'
             }
           >
+
             <span
               className={`w-2 h-2 rounded-full ${
-                socketStatus === 'connected'
+                socketStatus ===
+                'connected'
                   ? 'bg-emerald-400'
-                  : socketStatus === 'reconnecting'
+                  : socketStatus ===
+                    'reconnecting'
                   ? 'bg-amber-400 animate-pulse'
                   : 'bg-red-400'
               }`}
@@ -998,24 +2296,31 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
             <span
               className={`text-[10px] font-bold ${
-                socketStatus === 'connected'
+                socketStatus ===
+                'connected'
                   ? 'text-emerald-400'
-                  : socketStatus === 'reconnecting'
+                  : socketStatus ===
+                    'reconnecting'
                   ? 'text-amber-400'
                   : 'text-red-400'
               }`}
             >
-              {socketStatus === 'connected'
+              {socketStatus ===
+              'connected'
                 ? 'LIVE'
-                : socketStatus === 'reconnecting'
+                : socketStatus ===
+                  'reconnecting'
                 ? 'RECONNECTING'
                 : 'OFFLINE'}
             </span>
+
           </div>
 
           <button
             onClick={() =>
-              setShowReportModal(true)
+              setShowReportModal(
+                true
+              )
             }
             className="text-xs bg-amber-600 hover:bg-amber-500 text-white px-3 py-1.5 rounded-lg font-bold flex items-center space-x-1.5 shadow"
           >
@@ -1062,11 +2367,11 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                 ====================================================== */}
 
             <form
-              onSubmit={handleRoutePlannerSubmit}
+              onSubmit={
+                handleRoutePlannerSubmit
+              }
               className="bg-slate-950 rounded-xl border border-slate-800 shadow-inner relative overflow-visible"
             >
-
-              {/* Planner Header */}
 
               <div className="px-4 pt-4 pb-3 border-b border-slate-800">
 
@@ -1090,17 +2395,11 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
               </div>
 
-              {/* From / To */}
-
               <div className="px-4 pt-4">
 
                 <div className="relative">
 
-                  {/* Connecting Line */}
-
                   <div className="absolute left-[7px] top-[22px] bottom-[22px] w-px bg-slate-700" />
-
-                  {/* Origin */}
 
                   <div className="relative flex items-start gap-3">
 
@@ -1114,13 +2413,23 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
                       <input
                         type="text"
-                        value={origin}
+                        value={
+                          origin
+                        }
                         onChange={(e) => {
-                          setOrigin(e.target.value);
-                          setShowOriginSuggestions(true);
+                          setOrigin(
+                            e.target
+                              .value
+                          );
+
+                          setShowOriginSuggestions(
+                            true
+                          );
                         }}
                         onFocus={() =>
-                          setShowOriginSuggestions(true)
+                          setShowOriginSuggestions(
+                            true
+                          )
                         }
                         className="w-full bg-slate-900 border border-slate-800 focus:border-emerald-500 rounded-lg px-3 py-2 text-xs text-white font-semibold focus:outline-none transition"
                         placeholder="Starting location"
@@ -1130,25 +2439,39 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                         <div className="absolute left-0 right-0 mt-1 bg-slate-900 border border-slate-700 rounded-lg shadow-2xl z-[60] max-h-36 overflow-y-auto divide-y divide-slate-800 text-xs">
 
                           {INDORE_HUBS
-                            .filter((h) =>
-                              h
-                                .toLowerCase()
-                                .includes(
-                                  origin.toLowerCase()
-                                )
+                            .filter(
+                              (
+                                h
+                              ) =>
+                                h
+                                  .toLowerCase()
+                                  .includes(
+                                    origin.toLowerCase()
+                                  )
                             )
-                            .map((hub, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() =>
-                                  handleSelectOrigin(hub)
-                                }
-                                className="w-full text-left p-2 hover:bg-slate-800 cursor-pointer text-white transition"
-                              >
-                                {hub}
-                              </button>
-                            ))}
+                            .map(
+                              (
+                                hub,
+                                idx
+                              ) => (
+                                <button
+                                  key={
+                                    idx
+                                  }
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectOrigin(
+                                      hub
+                                    )
+                                  }
+                                  className="w-full text-left p-2 hover:bg-slate-800 cursor-pointer text-white transition"
+                                >
+                                  {
+                                    hub
+                                  }
+                                </button>
+                              )
+                            )}
 
                         </div>
                       )}
@@ -1156,8 +2479,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                     </div>
 
                   </div>
-
-                  {/* Destination */}
 
                   <div className="relative flex items-start gap-3 mt-4">
 
@@ -1171,13 +2492,23 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
                       <input
                         type="text"
-                        value={destination}
+                        value={
+                          destination
+                        }
                         onChange={(e) => {
-                          setDestination(e.target.value);
-                          setShowDestSuggestions(true);
+                          setDestination(
+                            e.target
+                              .value
+                          );
+
+                          setShowDestSuggestions(
+                            true
+                          );
                         }}
                         onFocus={() =>
-                          setShowDestSuggestions(true)
+                          setShowDestSuggestions(
+                            true
+                          )
                         }
                         className="w-full bg-slate-900 border border-slate-800 focus:border-blue-500 rounded-lg px-3 py-2 text-xs text-white font-semibold focus:outline-none transition"
                         placeholder="Destination"
@@ -1187,25 +2518,39 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                         <div className="absolute left-0 right-0 mt-1 bg-slate-900 border border-slate-700 rounded-lg shadow-2xl z-[60] max-h-36 overflow-y-auto divide-y divide-slate-800 text-xs">
 
                           {INDORE_HUBS
-                            .filter((h) =>
-                              h
-                                .toLowerCase()
-                                .includes(
-                                  destination.toLowerCase()
-                                )
+                            .filter(
+                              (
+                                h
+                              ) =>
+                                h
+                                  .toLowerCase()
+                                  .includes(
+                                    destination.toLowerCase()
+                                  )
                             )
-                            .map((hub, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() =>
-                                  handleSelectDest(hub)
-                                }
-                                className="w-full text-left p-2 hover:bg-slate-800 cursor-pointer text-white transition"
-                              >
-                                {hub}
-                              </button>
-                            ))}
+                            .map(
+                              (
+                                hub,
+                                idx
+                              ) => (
+                                <button
+                                  key={
+                                    idx
+                                  }
+                                  type="button"
+                                  onClick={() =>
+                                    handleSelectDest(
+                                      hub
+                                    )
+                                  }
+                                  className="w-full text-left p-2 hover:bg-slate-800 cursor-pointer text-white transition"
+                                >
+                                  {
+                                    hub
+                                  }
+                                </button>
+                              )
+                            )}
 
                         </div>
                       )}
@@ -1217,8 +2562,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                 </div>
 
               </div>
-
-              {/* Calculate Route */}
 
               <div className="px-4 pt-4 pb-4">
 
@@ -1256,8 +2599,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
             </form>
 
-            {/* Directions Error */}
-
             {directionsError && (
               <div className="bg-red-950/60 border border-red-500/50 p-3 rounded-xl text-xs space-y-1">
 
@@ -1277,8 +2618,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
               </div>
             )}
-
-            {/* Auto Reroute */}
 
             <div className="flex items-center justify-between bg-slate-950 p-3 rounded-xl border border-slate-800 text-xs">
 
@@ -1307,15 +2646,14 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                 }
                 onChange={(e) =>
                   setAutoRerouteEnabled(
-                    e.target.checked
+                    e.target
+                      .checked
                   )
                 }
                 className="w-4 h-4 accent-emerald-500 cursor-pointer"
               />
 
             </div>
-
-            {/* Primary Route Card */}
 
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-4 space-y-3 shadow-lg">
 
@@ -1326,7 +2664,8 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                 </span>
 
                 <span className="text-xs font-bold text-emerald-400 truncate max-w-[160px]">
-                  {origin} → {destination}
+                  {origin} →{' '}
+                  {destination}
                 </span>
 
               </div>
@@ -1386,8 +2725,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
               </div>
 
-              {/* Active Incident */}
-
               {liveIncidents.some(
                 (i) =>
                   i.status ===
@@ -1403,8 +2740,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
                 </div>
               )}
-
-              {/* Alternate Route */}
 
               {!routeSwitched ? (
                 <div className="bg-emerald-950/40 border border-emerald-500/40 p-3 rounded-lg flex items-center justify-between">
@@ -1447,8 +2782,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
             </div>
 
-            {/* Live Alerts */}
-
             <div className="space-y-2">
 
               <div className="flex items-center justify-between">
@@ -1469,15 +2802,15 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
               </div>
 
-              {liveNotifications.length === 0 &&
-              liveIncidents.length === 0 ? (
+              {liveNotifications.length ===
+                0 &&
+              liveIncidents.length ===
+                0 ? (
                 <div className="bg-slate-950 border border-slate-800 p-3 rounded-xl text-center text-xs text-slate-500">
                   No active incidents or advisories. Corridors clear.
                 </div>
               ) : (
                 <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-
-                  {/* Notifications */}
 
                   {liveNotifications
                     .slice(0, 5)
@@ -1495,7 +2828,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
                       return (
                         <div
-                          key={n.id}
+                          key={
+                            n.id
+                          }
                           className={`border p-3 rounded-xl text-xs space-y-1.5 transition-all ${
                             isResolved
                               ? 'bg-emerald-950/20 border-emerald-500/40'
@@ -1518,7 +2853,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                                   : 'text-amber-400'
                               }`}
                             >
-                              {n.title}
+                              {
+                                n.title
+                              }
                             </span>
 
                             <span
@@ -1536,7 +2873,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                           </div>
 
                           <p className="text-slate-300 text-[11px] leading-relaxed">
-                            {n.message}
+                            {
+                              n.message
+                            }
                           </p>
 
                           <div className="flex items-center justify-between text-[9px] text-slate-500 pt-1 border-t border-slate-800/60">
@@ -1562,13 +2901,15 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                       );
                     })}
 
-                  {/* Incidents */}
-
                   {liveIncidents
                     .filter(
-                      (inc) =>
+                      (
+                        inc
+                      ) =>
                         !liveNotifications.some(
-                          (n) =>
+                          (
+                            n
+                          ) =>
                             n.incidentId ===
                             inc.id
                         )
@@ -1582,7 +2923,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
                       return (
                         <div
-                          key={inc.id}
+                          key={
+                            inc.id
+                          }
                           className={`border p-3 rounded-xl text-xs space-y-1.5 transition-all ${
                             isResolved
                               ? 'bg-emerald-950/20 border-emerald-500/40'
@@ -1598,34 +2941,44 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                             <span className="font-bold text-white flex items-center gap-1">
 
                               <span className="text-amber-400">
-                                {inc.type}:
+                                {
+                                  inc.type
+                                }:
                               </span>
 
-                              {inc.title}
+                              {
+                                inc.title
+                              }
 
                             </span>
 
                             <span
-                              className={`text-[9px] px-1.5 py-0.2 rounded font-bold uppercase border ${
+                              className={`text-[9px] px-1.5 py-0.5 rounded font-bold uppercase border ${
                                 isResolved
                                   ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
                                   : 'bg-amber-500/20 text-amber-400 border-amber-500/40'
                               }`}
                             >
-                              {inc.status}
+                              {
+                                inc.status
+                              }
                             </span>
 
                           </div>
 
                           <p className="text-slate-300 text-[11px]">
-                            {inc.description}
+                            {
+                              inc.description
+                            }
                           </p>
 
                           <div className="flex items-center justify-between text-[9px] text-slate-400 pt-1 border-t border-slate-800/60">
 
                             <span className="font-mono text-blue-400">
 
-                              {inc.roadName} (
+                              {
+                                inc.roadName
+                              } (
                               {inc.location?.lat?.toFixed(
                                 4
                               )}
@@ -1638,7 +2991,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                             </span>
 
                             <span className="font-bold uppercase text-amber-400">
-                              {inc.severity}
+                              {
+                                inc.severity
+                              }
                             </span>
 
                           </div>
@@ -1667,7 +3022,9 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
           <IndoreMap
             provider="GoogleMaps"
             roads={liveRoads}
-            incidents={liveIncidents}
+            incidents={
+              liveIncidents
+            }
             constructions={[]}
             directionsRoute={
               directionsData?.routes?.[0]
@@ -1695,7 +3052,8 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                         'Eastern Bypass'
                       ],
 
-                      isRecommended: true,
+                      isRecommended:
+                        true,
 
                       recommendationReason:
                         'Authority Diversion Active',
@@ -1723,8 +3081,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
           <div className="bg-slate-900 border border-red-500/50 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl relative animate-bounce-short">
 
-            {/* Header */}
-
             <div className="flex items-center space-x-3 text-red-400 border-b border-slate-800 pb-3">
 
               <div className="w-10 h-10 rounded-full bg-red-600/20 border border-red-500/40 flex items-center justify-center">
@@ -1747,8 +3103,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
             </div>
 
-            {/* Dynamic Road Name */}
-
             {alertRoadName && (
               <div className="bg-red-950/50 border border-red-500/30 rounded-xl p-3">
 
@@ -1757,19 +3111,19 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                 </span>
 
                 <p className="text-white text-base font-extrabold mt-1">
-                  {alertRoadName}
+                  {
+                    alertRoadName
+                  }
                 </p>
 
               </div>
             )}
 
-            {/* Dynamic Message */}
-
             <p className="text-xs text-slate-300 leading-relaxed">
-              {alertMessage}
+              {
+                alertMessage
+              }
             </p>
-
-            {/* Dynamic Reason */}
 
             {alertReason && (
               <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
@@ -1779,13 +3133,13 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                 </span>
 
                 <p className="text-xs text-slate-300 mt-1 leading-relaxed">
-                  {alertReason}
+                  {
+                    alertReason
+                  }
                 </p>
 
               </div>
             )}
-
-            {/* Route Information */}
 
             <div className="bg-slate-950 p-3 rounded-xl border border-slate-800 space-y-2 text-xs">
 
@@ -1834,8 +3188,6 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
               </div>
 
             </div>
-
-            {/* Actions */}
 
             <div className="flex space-x-2 pt-2">
 
@@ -1933,10 +3285,13 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
                   </label>
 
                   <select
-                    value={reportType}
+                    value={
+                      reportType
+                    }
                     onChange={(e) =>
                       setReportType(
-                        e.target.value
+                        e.target
+                          .value
                       )
                     }
                     className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2.5 text-white focus:outline-none"
@@ -1978,10 +3333,13 @@ export const CivilianApp: React.FC<CivilianAppProps> = ({
 
                   <textarea
                     rows={3}
-                    value={reportDesc}
+                    value={
+                      reportDesc
+                    }
                     onChange={(e) =>
                       setReportDesc(
-                        e.target.value
+                        e.target
+                          .value
                       )
                     }
                     placeholder="Describe obstacle, affected lanes, or landmarks..."
