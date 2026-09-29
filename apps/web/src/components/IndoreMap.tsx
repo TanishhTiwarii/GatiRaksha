@@ -254,7 +254,15 @@ export const IndoreMap: React.FC<IndoreMapProps> = ({
         {/* ======================================================
             RENDER ROAD NETWORK POLYLINES
         ====================================================== */}
-        {roads.map((road) => {
+        {roads
+  .filter(
+    (road) =>
+      road.isClosed ||
+      road.congestionPercentage >= 55 ||
+      road.incidentCount > 0 ||
+      road.activeConstructionCount > 0
+  )
+  .map((road) => {
           const isSelected =
             selectedRoad?.id === road.id;
 
@@ -348,51 +356,88 @@ export const IndoreMap: React.FC<IndoreMapProps> = ({
         })}
 
         {/* ======================================================
-            PRIMARY SELECTED DIRECTIONS ROUTE
+            OSRM ROUTES — ACTIVE + ALTERNATIVES
         ====================================================== */}
         {(() => {
-          const pts: [number, number][] =
-            directionsRoute?.pathPoints ||
-            directionsRoute?.routes?.[0]?.pathPoints ||
-            directionsRoute?.coordinates ||
-            [];
+          const routeList = Array.isArray(directionsRoute?.routes)
+            ? directionsRoute.routes
+            : [];
 
-          if (pts.length === 0) {
-            return null;
-          }
+          const activeIndex =
+            Number.isInteger(directionsRoute?.routeIndex) &&
+            directionsRoute.routeIndex >= 0 &&
+            directionsRoute.routeIndex < routeList.length
+              ? directionsRoute.routeIndex
+              : 0;
 
-          const startPt = pts[0];
-          const endPt =
-            pts[pts.length - 1];
+          const toLeafletPoints = (route: any): [number, number][] => {
+            if (Array.isArray(route?.pathPoints) && route.pathPoints.length >= 2) {
+              return route.pathPoints;
+            }
+
+            const coords = route?.geometry?.type === 'LineString'
+              ? route.geometry.coordinates
+              : [];
+
+            if (!Array.isArray(coords)) return [];
+
+            return coords
+              .filter((p: any) => Array.isArray(p) && p.length >= 2)
+              .map((p: [number, number]) => [Number(p[1]), Number(p[0])] as [number, number]);
+          };
+
+          const candidates = routeList
+            .map((route: any, index: number) => ({
+              route,
+              index,
+              points: toLeafletPoints(route)
+            }))
+            .filter(({ points }: { points: [number, number][] }) => points.length >= 2);
+
+          if (candidates.length === 0) return null;
+
+          const ordered = [
+            ...candidates.filter((c: { index: number }) => c.index !== activeIndex),
+            ...candidates.filter((c: { index: number }) => c.index === activeIndex)
+          ];
+
+          const activeCandidate = candidates.find(
+            (c: { index: number }) => c.index === activeIndex
+          ) || candidates[0];
 
           return (
             <>
-              <Polyline
-                positions={pts}
-                pathOptions={{
-                  color: '#10B981',
-                  weight: 8,
-                  opacity: 0.9,
-                  lineCap: 'round',
-                  lineJoin: 'round'
-                }}
-              >
-                <Popup>
-                  <div className="p-1 min-w-[180px]">
+              {ordered.map(({ route, index, points }: { route: any; index: number; points: [number, number][] }) => {
+                const isActive = index === activeCandidate.index;
+                return (
+                  <Polyline
+                    key={`osrm-route-${index}-${points.length}-${points[0]?.[0] ?? 0}-${points[points.length - 1]?.[0] ?? 0}`}
+                    positions={points}
+                    pathOptions={{
+                      color: isActive ? '#10B981' : '#F59E0B',
+                      weight: isActive ? 9 : 6,
+                      opacity: isActive ? 1 : 0.8,
+                      dashArray: isActive ? undefined : '12, 8',
+                      lineCap: 'round',
+                      lineJoin: 'round'
+                    }}
+                  >
+                    <Popup>
+                      <div className="p-1 min-w-[180px]">
+                        <span className="font-bold text-xs">
+                          {isActive ? 'ACTIVE OSRM ROUTE' : `OSRM ALTERNATIVE ${index + 1}`}
+                        </span>
+                        <p className="text-[11px] text-slate-300">
+                          {route?.distance?.text || '—'} • {route?.duration?.text || '—'}
+                        </p>
+                      </div>
+                    </Popup>
+                  </Polyline>
+                );
+              })}
 
-                    <span className="font-bold text-xs text-emerald-400">
-                      Selected Commuter Route
-                    </span>
-
-                    <p className="text-[11px] text-slate-300">
-                      Optimal path calculated for active navigation
-                    </p>
-                  </div>
-                </Popup>
-              </Polyline>
-
-              {startPt && (
-                <Marker position={startPt}>
+              {activeCandidate.points[0] && (
+                <Marker position={activeCandidate.points[0]}>
                   <Popup>
                     <div className="text-xs font-bold text-emerald-400">
                       📍 Origin Point
@@ -401,8 +446,8 @@ export const IndoreMap: React.FC<IndoreMapProps> = ({
                 </Marker>
               )}
 
-              {endPt && (
-                <Marker position={endPt}>
+              {activeCandidate.points[activeCandidate.points.length - 1] && (
+                <Marker position={activeCandidate.points[activeCandidate.points.length - 1]}>
                   <Popup>
                     <div className="text-xs font-bold text-blue-400">
                       🏁 Destination Point

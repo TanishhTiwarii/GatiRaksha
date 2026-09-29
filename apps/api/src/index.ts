@@ -904,94 +904,175 @@ app.get('/api/directions', async (req: Request, res: Response) => {
   const destination = req.query.destination as string;
 
   if (!origin || !destination) {
-    console.log(`[Google Maps API] GET /api/directions | Status: 400 Bad Request (Missing origin or destination)`);
-    return res.status(400).json({ 
-      error: 'INVALID_REQUEST', 
-      message: 'Both origin and destination query parameters are required' 
-    });
-  }
-
-  const serverKey = process.env.SERVER_MAPS_API_KEY;
-
-  if (!serverKey) {
-    const origCoords = getHubCoords(origin);
-    const destCoords = getHubCoords(destination);
-    const rawDist = calculateHaversineKm(origCoords.lat, origCoords.lng, destCoords.lat, destCoords.lng);
-    const distanceKm = Math.max(1.8, Math.round(rawDist * 1.35 * 10) / 10);
-    const durationMins = Math.max(5, Math.round(distanceKm * 2.4));
-    const durationTrafficMins = Math.round(durationMins * 1.3);
-
-    const midLat = (origCoords.lat + destCoords.lat) / 2 + 0.004;
-    const midLng = (origCoords.lng + destCoords.lng) / 2 - 0.004;
-    const pathPoints: [number, number][] = [
-      [origCoords.lat, origCoords.lng],
-      [origCoords.lat * 0.65 + midLat * 0.35, origCoords.lng * 0.65 + midLng * 0.35],
-      [midLat, midLng],
-      [midLat * 0.35 + destCoords.lat * 0.65, midLng * 0.35 + destCoords.lng * 0.65],
-      [destCoords.lat, destCoords.lng]
-    ];
-
-    console.warn(`[Google Maps API] GET /api/directions | SERVER_MAPS_API_KEY empty. Returning calculated route: ${origin} -> ${destination} (${distanceKm} km, ${durationTrafficMins} mins)`);
-    return res.json({
-      status: 'SIMULATED_OK',
-      warning: 'SERVER_MAPS_API_KEY is empty. Returning calculated Indore corridor route.',
-      origin,
-      destination,
-      originCoords: origCoords,
-      destinationCoords: destCoords,
-      duration: { text: `${durationMins} mins`, value: durationMins * 60 },
-      duration_in_traffic: { text: `${durationTrafficMins} mins`, value: durationTrafficMins * 60 },
-      distance: { text: `${distanceKm.toFixed(1)} km`, value: Math.round(distanceKm * 1000) },
-      pathPoints,
-      routes: [
-        {
-          summary: `Via Indore Main Corridor (${origin} to ${destination})`,
-          pathPoints,
-          legs: [{
-            distance: { text: `${distanceKm.toFixed(1)} km`, value: Math.round(distanceKm * 1000) },
-            duration: { text: `${durationMins} mins`, value: durationMins * 60 },
-            duration_in_traffic: { text: `${durationTrafficMins} mins`, value: durationTrafficMins * 60 },
-            start_address: origin,
-            end_address: destination
-          }]
-        }
-      ]
+    return res.status(400).json({
+      error: 'INVALID_REQUEST',
+      message: 'Both origin and destination query parameters are required'
     });
   }
 
   try {
-    const url = `https://maps.googleapis.com/maps/api/directions/json?origin=${encodeURIComponent(origin)}&destination=${encodeURIComponent(destination)}&departure_time=now&traffic_model=best_guess&key=${serverKey}`;
+    const originCoords = getHubCoords(origin);
+    const destinationCoords = getHubCoords(destination);
+
+    const coordinates = [
+      `${originCoords.lng},${originCoords.lat}`,
+      `${destinationCoords.lng},${destinationCoords.lat}`
+    ].join(';');
+
+    const osrmBaseUrl =
+      process.env.OSRM_BASE_URL ||
+      'https://router.project-osrm.org';
+
+    const url =
+      `${osrmBaseUrl}/route/v1/driving/${coordinates}` +
+      `?overview=full` +
+      `&geometries=geojson` +
+      `&steps=true` +
+      `&alternatives=true`;
+
+    console.log(
+      `[OSRM] Routing ${origin} -> ${destination}`
+    );
+
     const apiRes = await fetch(url);
-    const data = await apiRes.json();
 
-    console.log(`[Google Maps API] GET /api/directions | Outgoing HTTP Status: ${apiRes.status} | Google API Status: ${data.status}`);
+    if (!apiRes.ok) {
+      const errorText = await apiRes.text();
 
-    if (data.status === 'OK') {
-      const leg = data.routes[0]?.legs[0];
-      return res.json({
-        status: 'OK',
-        origin: leg?.start_address || origin,
-        destination: leg?.end_address || destination,
-        duration: leg?.duration,
-        duration_in_traffic: leg?.duration_in_traffic || leg?.duration,
-        distance: leg?.distance,
-        routes: data.routes
-      });
-    } else {
-      let httpCode = 400;
-      if (data.status === 'REQUEST_DENIED') httpCode = 403;
-      if (data.status === 'OVER_QUERY_LIMIT') httpCode = 429;
-      if (data.status === 'ZERO_RESULTS') httpCode = 404;
+      console.error(
+        `[OSRM] HTTP ${apiRes.status}: ${errorText}`
+      );
 
-      return res.status(httpCode).json({
-        error: data.status,
-        message: data.error_message || `Google Directions API returned ${data.status}`,
-        status: data.status
+      return res.status(502).json({
+        error: 'OSRM_ERROR',
+        message: `OSRM routing service returned HTTP ${apiRes.status}`
       });
     }
+
+    const data = await apiRes.json();
+
+    if (data.code !== 'Ok' || !data.routes?.length) {
+      return res.status(404).json({
+        error: 'ROUTE_NOT_FOUND',
+        message:
+          data.message ||
+          'OSRM could not find a route between the selected locations',
+        status: data.code
+      });
+    }
+
+    const convertGeometryToLeafletPoints = (
+      geometry: any
+    ): [number, number][] => {
+      if (
+        !geometry ||
+        geometry.type !== 'LineString' ||
+        !Array.isArray(geometry.coordinates)
+      ) {
+        return [];
+      }
+
+      return geometry.coordinates
+        .filter(
+          (point: any) =>
+            Array.isArray(point) &&
+            point.length >= 2 &&
+            Number.isFinite(Number(point[0])) &&
+            Number.isFinite(Number(point[1]))
+        )
+        .map(
+          (point: [number, number]) =>
+            [Number(point[1]), Number(point[0])] as [
+              number,
+              number
+            ]
+        );
+    };
+
+    const routes = data.routes.map(
+      (route: any, index: number) => {
+        const pathPoints =
+          convertGeometryToLeafletPoints(route.geometry);
+
+        const distanceKm =
+          Number(route.distance || 0) / 1000;
+
+        const durationMins =
+          Number(route.duration || 0) / 60;
+
+        return {
+          summary:
+            index === 0
+              ? `OSRM route from ${origin} to ${destination}`
+              : `OSRM alternative route ${index + 1}`,
+
+          pathPoints,
+
+          geometry: route.geometry,
+
+          distance: {
+            text: `${distanceKm.toFixed(1)} km`,
+            value: Math.round(Number(route.distance || 0))
+          },
+
+          duration: {
+            text: `${Math.max(
+              1,
+              Math.round(durationMins)
+            )} mins`,
+            value: Math.round(Number(route.duration || 0))
+          },
+
+          legs: route.legs || [],
+
+          weight: route.weight,
+
+          weight_name: route.weight_name
+        };
+      }
+    );
+
+    const primaryRoute = routes[0];
+
+    console.log(
+      `[OSRM] Route OK | ${origin} -> ${destination} | ` +
+      `${primaryRoute.distance.text} | ` +
+      `${primaryRoute.duration.text} | ` +
+      `${routes.length} route(s)`
+    );
+
+    return res.json({
+      status: 'OK',
+      provider: 'OSRM',
+      origin,
+      destination,
+      originCoords,
+      destinationCoords,
+
+      distance: primaryRoute.distance,
+
+      duration: primaryRoute.duration,
+
+      // Live traffic will be added through GatiRaksha later.
+      duration_in_traffic: primaryRoute.duration,
+
+      pathPoints: primaryRoute.pathPoints,
+
+      routes
+    });
+
   } catch (err: any) {
-    console.error(`[Google Maps API] GET /api/directions Error:`, err);
-    return res.status(500).json({ error: 'SERVER_ERROR', message: err.message || 'Failed to query Directions API' });
+    console.error(
+      `[OSRM] GET /api/directions Error:`,
+      err
+    );
+
+    return res.status(500).json({
+      error: 'SERVER_ERROR',
+      message:
+        err.message ||
+        'Failed to query OSRM routing service'
+    });
   }
 });
 

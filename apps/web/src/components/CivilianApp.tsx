@@ -327,9 +327,11 @@ const decodeGooglePolyline = (
  * Extract route geometry from all supported formats.
  */
 const extractRoutePoints = (
-  directionsData: any
+  directionsData: any,
+  routeIndex = 0
 ): LatLngPoint[] => {
   const route =
+    directionsData?.routes?.[routeIndex] ||
     directionsData?.routes?.[0] ||
     directionsData;
 
@@ -360,6 +362,37 @@ const extractRoutePoints = (
       2
   ) {
     return directionsData.pathPoints;
+  }
+
+  /*
+   * Native OSRM GeoJSON route geometry.
+   * OSRM returns [lng, lat], while Leaflet/GatiRaksha uses
+   * [lat, lng]. Supporting this here is important because the
+   * selected alternate route must be drawable immediately after
+   * the user clicks SWITCH TO ALTERNATE ROUTE.
+   */
+  const osrmCoordinates =
+    route?.geometry?.type === 'LineString' &&
+    Array.isArray(route?.geometry?.coordinates)
+      ? route.geometry.coordinates
+      : [];
+
+  if (osrmCoordinates.length >= 2) {
+    return osrmCoordinates
+      .filter(
+        (point: any) =>
+          Array.isArray(point) &&
+          point.length >= 2 &&
+          Number.isFinite(Number(point[0])) &&
+          Number.isFinite(Number(point[1]))
+      )
+      .map(
+        (point: [number, number]) =>
+          [
+            Number(point[1]),
+            Number(point[0])
+          ] as LatLngPoint
+      );
   }
 
   /*
@@ -559,7 +592,8 @@ const countRoutePointsNearRoad = (
  */
 const roadAffectsActiveRoute = (
   road: RoadSegment | undefined,
-  directionsData: any
+  directionsData: any,
+  routeIndex = 0
 ) => {
   /*
    * ============================================================
@@ -594,7 +628,10 @@ const roadAffectsActiveRoute = (
   }
 
   const routePoints =
-    extractRoutePoints(directionsData);
+    extractRoutePoints(
+      directionsData,
+      routeIndex
+    );
 
   /*
    * No route geometry = never guess.
@@ -860,6 +897,22 @@ export const CivilianApp: React.FC<
   ] = useState(false);
 
   const [
+    selectedRouteIndex,
+    setSelectedRouteIndex
+  ] = useState(0);
+
+  /*
+   * Explicit active-route object used by the map.
+   * Keeping this separate from the route index prevents a stale
+   * directionsData render from leaving the map on the old route
+   * after a manual reroute.
+   */
+  const [
+    activeRoute,
+    setActiveRoute
+  ] = useState<any>(null);
+
+  const [
     alertRoadName,
     setAlertRoadName
   ] =
@@ -964,6 +1017,9 @@ export const CivilianApp: React.FC<
   const activeDirectionsRef =
     useRef<any>(null);
 
+  const selectedRouteIndexRef =
+    useRef(0);
+
   const originRef =
     useRef(origin);
 
@@ -977,6 +1033,11 @@ export const CivilianApp: React.FC<
     useRef<string | null>(
       null
     );
+
+  useEffect(() => {
+    selectedRouteIndexRef.current =
+      selectedRouteIndex;
+  }, [selectedRouteIndex]);
 
   useEffect(() => {
     autoRerouteRef.current =
@@ -1150,6 +1211,35 @@ export const CivilianApp: React.FC<
   ] =
     useState(false);
 
+  const normalizeDirectionsData = (
+    data: any
+  ) => {
+    const rawRoutes = Array.isArray(
+      data?.routes
+    )
+      ? data.routes
+      : [];
+
+    const routes = rawRoutes.map(
+      (route: any, index: number) => ({
+        ...route,
+        pathPoints: extractRoutePoints(
+          {
+            routes: [route],
+            pathPoints: route?.pathPoints
+          },
+          0
+        ),
+        routeIndex: index
+      })
+    );
+
+    return {
+      ...data,
+      routes
+    };
+  };
+
   const fetchDirectionsRoute =
     async (
       origStr: string,
@@ -1171,14 +1261,29 @@ export const CivilianApp: React.FC<
       );
 
       try {
-        const data =
+        const rawData =
           await ApiService.getDirections(
             origStr,
             destStr
           );
 
+        const data =
+          normalizeDirectionsData(
+            rawData
+          );
+
+        const firstRoute =
+          data?.routes?.[0] || null;
+
         setDirectionsData(
           data
+        );
+
+        selectedRouteIndexRef.current = 0;
+        setSelectedRouteIndex(0);
+
+        setActiveRoute(
+          firstRoute
         );
 
         activeDirectionsRef.current =
@@ -1193,7 +1298,8 @@ export const CivilianApp: React.FC<
               destStr,
             routePoints:
               extractRoutePoints(
-                data
+                data,
+                0
               )
           }
         );
@@ -1296,6 +1402,9 @@ export const CivilianApp: React.FC<
         false
       );
 
+      setSelectedRouteIndex(0);
+      setActiveRoute(null);
+
       fetchDirectionsRoute(
         origin,
         destination
@@ -1314,6 +1423,9 @@ export const CivilianApp: React.FC<
     setRouteSwitched(
       false
     );
+
+    setSelectedRouteIndex(0);
+    setActiveRoute(null);
 
     fetchDirectionsRoute(
       hub,
@@ -1334,11 +1446,211 @@ export const CivilianApp: React.FC<
       false
     );
 
+    setSelectedRouteIndex(0);
+    setActiveRoute(null);
+
     fetchDirectionsRoute(
       origin,
       hub
     );
   };
+
+  /*
+   * ============================================================
+   * REAL OSRM REROUTING
+   * ============================================================
+   *
+   * Recalculate the current journey through OSRM and select the
+   * best available route that does not intersect the affected
+   * GatiRaksha road corridor.
+   */
+  const activateBestAlternativeRoute =
+    async (
+      affectedRoad?: RoadSegment
+    ) => {
+      try {
+        const rawData =
+          await ApiService.getDirections(
+            originRef.current,
+            destinationRef.current
+          );
+
+        const data =
+          normalizeDirectionsData(
+            rawData
+          );
+
+        const routes =
+          Array.isArray(
+            data?.routes
+          )
+            ? data.routes
+            : [];
+
+        if (
+          routes.length === 0
+        ) {
+          return false;
+        }
+
+        const candidateRoutes: Array<{
+          route: any;
+          index: number;
+        }> =
+          routes
+            .map(
+              (
+                route: any,
+                index: number
+              ): {
+                route: any;
+                index: number;
+              } => ({
+                route,
+                index
+              })
+            )
+            .filter(
+              ({
+                index
+              }: {
+                route: any;
+                index: number;
+              }) =>
+                index !==
+                selectedRouteIndexRef.current
+            );
+
+        const safeRoutes =
+          affectedRoad
+            ? candidateRoutes.filter(
+                ({
+                  route
+                }) =>
+                  !roadAffectsActiveRoute(
+                    affectedRoad,
+                    {
+                      ...data,
+                      routes: [
+                        route
+                      ]
+                    },
+                    0
+                  )
+              )
+            : candidateRoutes;
+
+        /*
+         * If no alternative is available, do not pretend that
+         * rerouting succeeded.
+         */
+        if (
+          safeRoutes.length === 0
+        ) {
+          console.warn(
+            'GatiRaksha: No safe OSRM alternative route was found.'
+          );
+
+          return false;
+        }
+
+        /*
+         * Choose the available safe route with the shortest
+         * OSRM duration.
+         */
+        safeRoutes.sort(
+          (
+            a: {
+              route: any;
+              index: number;
+            },
+            b: {
+              route: any;
+              index: number;
+            }
+          ) =>
+            Number(
+              a.route?.duration ||
+                Infinity
+            ) -
+            Number(
+              b.route?.duration ||
+                Infinity
+            )
+        );
+
+        const selected =
+          safeRoutes[0];
+
+        const selectedRoute = {
+          ...(data?.routes?.[selected.index] ||
+            selected.route),
+          pathPoints:
+            extractRoutePoints(
+              data,
+              selected.index
+            ),
+          routeIndex:
+            selected.index
+        };
+
+        const nextDirectionsData = {
+          ...data,
+          routes:
+            data.routes.map(
+              (r: any, i: number) =>
+                i === selected.index
+                  ? selectedRoute
+                  : r
+            )
+        };
+
+        setDirectionsData(
+          nextDirectionsData
+        );
+
+        activeDirectionsRef.current =
+          nextDirectionsData;
+
+        selectedRouteIndexRef.current =
+          selected.index;
+
+        setSelectedRouteIndex(
+          selected.index
+        );
+
+        setActiveRoute(
+          selectedRoute
+        );
+
+        setRouteSwitched(
+          selected.index !== 0
+        );
+
+        console.log(
+          'GatiRaksha: Alternate route activated',
+          {
+            routeIndex:
+              selected.index,
+            route: selectedRoute,
+            routePoints:
+              extractRoutePoints(
+                data,
+                selected.index
+              )
+          }
+        );
+
+        return true;
+      } catch (error) {
+        console.error(
+          'GatiRaksha: OSRM rerouting failed:',
+          error
+        );
+
+        return false;
+      }
+    };
 
   /*
    * ============================================================
@@ -1356,7 +1668,8 @@ export const CivilianApp: React.FC<
       reason,
       notification,
       alertKey,
-      shouldReroute = true
+      shouldReroute = true,
+      affectedRoad
     }: {
       title: string;
       message: string;
@@ -1365,6 +1678,7 @@ export const CivilianApp: React.FC<
       notification?: SystemNotification;
       alertKey: string;
       shouldReroute?: boolean;
+      affectedRoad?: RoadSegment;
     }) => {
       if (
         lastRealtimeAlertRef.current ===
@@ -1416,8 +1730,26 @@ export const CivilianApp: React.FC<
         if (
           autoRerouteRef.current
         ) {
-          setRouteSwitched(
-            true
+          void activateBestAlternativeRoute(
+            affectedRoad
+          ).then(
+            (
+              rerouted
+            ) => {
+              if (
+                rerouted
+              ) {
+                setShowRerouteModal(
+                  false
+                );
+
+                setToastBanner(
+                  affectedRoad
+                    ? `Automatically rerouted to avoid ${affectedRoad.name}.`
+                    : 'Automatically switched to the best available OSRM route.'
+                );
+              }
+            }
           );
         }
       }
@@ -1572,7 +1904,8 @@ export const CivilianApp: React.FC<
           const affectsCurrentRoute =
             roadAffectsActiveRoute(
               affectedRoad,
-              activeDirectionsRef.current
+              activeDirectionsRef.current,
+              selectedRouteIndexRef.current
             );
 
           console.log(
@@ -1602,7 +1935,16 @@ export const CivilianApp: React.FC<
           }
         }
 
+        const affectedRoad =
+          roadId
+            ? liveRoadsRef.current.find(
+                (road) =>
+                  road.id === roadId
+              )
+            : undefined;
+
         const roadName =
+          affectedRoad?.name ||
           roadId ||
           'Affected corridor';
 
@@ -1640,7 +1982,9 @@ export const CivilianApp: React.FC<
             notification.type ===
               'CRITICAL' ||
             notification.type ===
-              'HIGH'
+              'HIGH',
+
+          affectedRoad
         });
 
         refreshLiveData();
@@ -1743,7 +2087,8 @@ export const CivilianApp: React.FC<
         const affectsCurrentRoute =
           roadAffectsActiveRoute(
             closedRoad,
-            activeRouteData
+            activeRouteData,
+            selectedRouteIndexRef.current
           );
 
         /*
@@ -1859,7 +2204,9 @@ export const CivilianApp: React.FC<
 
           alertKey,
 
-          shouldReroute: true
+          shouldReroute: true,
+
+          affectedRoad: closedRoad
         });
 
         refreshLiveData();
@@ -1960,31 +2307,30 @@ export const CivilianApp: React.FC<
          * If the incident is tied to a road, make sure it
          * actually affects the active route.
          */
-        if (
+        const incidentRoad =
           inc.roadId
+            ? liveRoadsRef.current.find(
+                (road) =>
+                  road.id ===
+                  inc.roadId
+              )
+            : undefined;
+
+        if (
+          incidentRoad &&
+          !roadAffectsActiveRoute(
+            incidentRoad,
+            activeDirectionsRef.current,
+            selectedRouteIndexRef.current
+          )
         ) {
-          const incidentRoad =
-            liveRoadsRef.current.find(
-              (road) =>
-                road.id ===
-                inc.roadId
-            );
+          console.log(
+            'GatiRaksha: Ignoring incident outside active route:',
+            incidentRoad.name
+          );
 
-          if (
-            incidentRoad &&
-            !roadAffectsActiveRoute(
-              incidentRoad,
-              activeDirectionsRef.current
-            )
-          ) {
-            console.log(
-              'GatiRaksha: Ignoring incident outside active route:',
-              incidentRoad.name
-            );
-
-            refreshLiveData();
-            return;
-          }
+          refreshLiveData();
+          return;
         }
 
         showRealtimeAlert({
@@ -2011,7 +2357,10 @@ export const CivilianApp: React.FC<
             inc.severity ===
               'CRITICAL' ||
             inc.severity ===
-              'HIGH'
+              'HIGH',
+
+          affectedRoad:
+            incidentRoad
         });
 
         refreshLiveData();
@@ -2161,20 +2510,6 @@ export const CivilianApp: React.FC<
         console.error(e);
       }
     };
-
-  /*
-   * Existing temporary alternate route.
-   *
-   * DO NOT treat this as production routing.
-   * Real alternate routes will come from Google Routes.
-   */
-  const activeAlternateCoordinates:
-    [number, number][] = [
-      [22.7533, 75.8937],
-      [22.7400, 75.9450],
-      [22.7200, 75.9130],
-      [22.7196, 75.8577]
-    ];
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans select-none">
@@ -2607,7 +2942,7 @@ export const CivilianApp: React.FC<
                   <ShieldAlert className="w-4 h-4" />
 
                   <span>
-                    Google Maps API Error
+                    Routing Engine Error
                   </span>
 
                 </div>
@@ -2675,50 +3010,29 @@ export const CivilianApp: React.FC<
                 <div>
 
                   <span className="text-2xl font-black text-white font-sans">
-
-                    {directionsData?.duration_in_traffic?.text ||
+                    {directionsData?.routes?.[selectedRouteIndex]?.duration?.text ||
                       directionsData?.duration?.text ||
-                      (routeSwitched
-                        ? '18 min'
-                        : '24 min')}
-
+                      '—'}
                   </span>
 
                   <span className="text-xs text-slate-400 block">
-
-                    {directionsData?.distance?.text ||
-                      (routeSwitched
-                        ? '6.2 km (Via Eastern Bypass)'
-                        : '8.7 km (Via AB Road)')}
-
+                    {directionsData?.routes?.[selectedRouteIndex]?.distance?.text ||
+                      directionsData?.distance?.text ||
+                      '—'}
                   </span>
 
                 </div>
 
                 <div className="text-right">
 
-                  <span
-                    className={`text-xs font-bold ${
-                      routeSwitched
-                        ? 'text-emerald-400'
-                        : 'text-amber-400'
-                    }`}
-                  >
-
-                    {routeSwitched
-                      ? 'LOW TRAFFIC'
-                      : 'MODERATE TRAFFIC'}
-
+                  <span className="text-xs font-bold text-cyan-400">
+                    OSRM ROUTE
                   </span>
 
                   <span className="text-[10px] text-slate-400 block">
-
-                    {directionsData?.duration
-                      ? `Base ETA: ${directionsData.duration.text}`
-                      : routeSwitched
-                      ? 'Optimized Alternate'
-                      : '+7 min delay'}
-
+                    {selectedRouteIndex > 0
+                      ? `Alternative ${selectedRouteIndex + 1}`
+                      : 'Primary route'}
                   </span>
 
                 </div>
@@ -2741,44 +3055,152 @@ export const CivilianApp: React.FC<
                 </div>
               )}
 
-              {!routeSwitched ? (
-                <div className="bg-emerald-950/40 border border-emerald-500/40 p-3 rounded-lg flex items-center justify-between">
-
-                  <div>
-
-                    <span className="text-xs font-bold text-emerald-400 block">
-                      ALTERNATE ROUTE
+              {Array.isArray(
+                directionsData?.routes
+              ) &&
+              directionsData.routes.length > 1 &&
+              !routeSwitched ? (
+                <div className="space-y-2">
+                  <div className="bg-slate-900/70 border border-slate-700 p-3 rounded-lg">
+                    <span className="text-xs font-bold text-cyan-400 block">
+                      OSRM ALTERNATIVE ROUTES
                     </span>
 
                     <span className="text-[11px] text-slate-300">
-                      ETA: 18 min • Low Traffic
+                      Real alternatives calculated from the OpenStreetMap road network.
                     </span>
-
                   </div>
 
-                  <button
-                    onClick={() =>
-                      setRouteSwitched(
-                        true
-                      )
-                    }
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-[11px] py-1.5 px-3 rounded-lg shadow uppercase"
-                  >
-                    SAVE 6 MIN
-                  </button>
+                  {directionsData.routes
+                    .slice(1)
+                    .map(
+                      (
+                        route: any,
+                        index: number
+                      ) => {
+                        const actualIndex =
+                          index + 1;
 
+                        return (
+                          <div
+                            key={`osrm-alt-${actualIndex}`}
+                            className="bg-emerald-950/40 border border-emerald-500/40 p-3 rounded-lg flex items-center justify-between"
+                          >
+                            <div>
+                              <span className="text-xs font-bold text-emerald-400 block">
+                                ALTERNATIVE {actualIndex + 1}
+                              </span>
+
+                              <span className="text-[11px] text-slate-300">
+                                {route.distance?.text ||
+                                  '—'}{' '}
+                                •{' '}
+                                {route.duration?.text ||
+                                  '—'}
+                              </span>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const selectedRoute =
+                                  directionsData?.routes?.[
+                                    actualIndex
+                                  ];
+
+                                if (!selectedRoute) {
+                                  console.warn(
+                                    'GatiRaksha: Selected OSRM alternative route was not found.',
+                                    {
+                                      actualIndex,
+                                      routeCount:
+                                        directionsData?.routes?.length || 0
+                                    }
+                                  );
+                                  return;
+                                }
+
+                                const selectedPathPoints =
+                                  extractRoutePoints(
+                                    directionsData,
+                                    actualIndex
+                                  );
+
+                                const renderableSelectedRoute = {
+                                  ...selectedRoute,
+                                  pathPoints:
+                                    selectedPathPoints,
+                                  routeIndex:
+                                    actualIndex
+                                };
+
+                                const nextDirectionsData = {
+                                  ...directionsData,
+                                  routes:
+                                    directionsData.routes.map(
+                                      (r: any, i: number) =>
+                                        i === actualIndex
+                                          ? renderableSelectedRoute
+                                          : r
+                                    )
+                                };
+
+                                selectedRouteIndexRef.current =
+                                  actualIndex;
+
+                                setDirectionsData(
+                                  nextDirectionsData
+                                );
+
+                                setSelectedRouteIndex(
+                                  actualIndex
+                                );
+
+                                setActiveRoute(
+                                  renderableSelectedRoute
+                                );
+
+                                setRouteSwitched(
+                                  actualIndex !== 0
+                                );
+
+                                setToastBanner(
+                                  `OSRM alternative route ${actualIndex + 1} activated.`
+                                );
+
+                                console.log(
+                                  'GatiRaksha: Manual OSRM route activated',
+                                  {
+                                    routeIndex: actualIndex,
+                                    route: selectedRoute,
+                                    pathPoints:
+                                      selectedRoute.pathPoints?.length || 0
+                                  }
+                                );
+                              }}
+                              className="bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold text-[11px] py-1.5 px-3 rounded-lg shadow uppercase"
+                            >
+                              USE ROUTE
+                            </button>
+                          </div>
+                        );
+                      }
+                    )}
                 </div>
-              ) : (
+              ) : routeSwitched &&
+                directionsData?.routes?.[
+                  selectedRouteIndex
+                ] ? (
                 <div className="bg-emerald-500/10 border border-emerald-500/30 p-2.5 rounded-lg flex items-center space-x-2 text-xs text-emerald-400">
-
                   <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
 
                   <span>
-                    Switched to optimal alternate route via Eastern Bypass.
+                    OSRM alternative route{' '}
+                    {selectedRouteIndex + 1}{' '}
+                    is active.
                   </span>
-
                 </div>
-              )}
+              ) : null}
 
             </div>
 
@@ -3010,7 +3432,7 @@ export const CivilianApp: React.FC<
           </div>
 
           <div className="text-[10px] text-slate-500 pt-2 border-t border-slate-800">
-            Connected to Google Maps Platform API Core
+            Connected to OpenStreetMap + OSRM routing
           </div>
 
         </div>
@@ -3020,50 +3442,45 @@ export const CivilianApp: React.FC<
         <div className="md:col-span-8 lg:col-span-9 h-full min-h-0">
 
           <IndoreMap
-            provider="GoogleMaps"
+            key={`active-route-${selectedRouteIndex}-${routeSwitched ? 'switched' : 'primary'}`}
+            provider="OpenStreetMap"
             roads={liveRoads}
             incidents={
               liveIncidents
             }
             constructions={[]}
-            directionsRoute={
-              directionsData?.routes?.[0]
-            }
-            activeAlternateRoutes={
-              routeSwitched
-                ? [
-                    {
-                      id: 'alt-civ-1',
+            directionsRoute={(() => {
+              /*
+               * SINGLE SOURCE OF TRUTH FOR THE MAP:
+               * pass every real OSRM candidate route plus the currently
+               * selected index. IndoreMap then decides which candidate is
+               * active (green) and which are alternatives (yellow).
+               */
+              const rawRoutes = Array.isArray(directionsData?.routes)
+                ? directionsData.routes
+                : [];
 
-                      routeName:
-                        'Eastern Bypass Alternate Route',
+              if (rawRoutes.length === 0) {
+                return null;
+              }
 
-                      distanceKm: 6.2,
+              const routes = rawRoutes.map((route: any, index: number) => ({
+                ...route,
+                pathPoints: extractRoutePoints(directionsData, index),
+                routeIndex: index
+              }));
 
-                      estimatedTimeMinutes: 18,
+              const activeIndex =
+                selectedRouteIndex >= 0 && selectedRouteIndex < routes.length
+                  ? selectedRouteIndex
+                  : 0;
 
-                      congestionPercentage: 25,
-
-                      capacityPercentage: 90,
-
-                      affectedUsersEstimate: 2000,
-
-                      viaRoads: [
-                        'Eastern Bypass'
-                      ],
-
-                      isRecommended:
-                        true,
-
-                      recommendationReason:
-                        'Authority Diversion Active',
-
-                      coordinates:
-                        activeAlternateCoordinates
-                    }
-                  ]
-                : []
-            }
+              return {
+                routes,
+                routeIndex: activeIndex,
+                pathPoints: routes[activeIndex]?.pathPoints || []
+              };
+            })()}
             selectedRoad={null}
             onSelectRoad={() => {}}
           />
@@ -3181,8 +3598,16 @@ export const CivilianApp: React.FC<
                   Alternate Route:
                 </span>
 
-                <span className="font-extrabold text-emerald-400">
-                  Available
+                <span
+                  className={`font-extrabold ${
+                    directionsData?.routes?.length > 1
+                      ? 'text-emerald-400'
+                      : 'text-amber-400'
+                  }`}
+                >
+                  {directionsData?.routes?.length > 1
+                    ? 'Available'
+                    : 'Not available'}
                 </span>
 
               </div>
@@ -3192,19 +3617,166 @@ export const CivilianApp: React.FC<
             <div className="flex space-x-2 pt-2">
 
               <button
-                onClick={() => {
-                  setRouteSwitched(
-                    true
-                  );
+                onClick={async () => {
+                  const affectedRoad =
+                    alertRoadName
+                      ? liveRoadsRef.current.find(
+                          (road) =>
+                            road.name ===
+                            alertRoadName
+                        )
+                      : undefined;
+
+                  /*
+                   * Prefer the already-calculated OSRM alternatives that
+                   * are visible to the user. Re-fetching here could return
+                   * a different alternative set (or only one route), which
+                   * made the popup button appear to do nothing.
+                   */
+                  const routes =
+                    Array.isArray(
+                      directionsData?.routes
+                    )
+                      ? directionsData.routes
+                      : [];
+
+                  const currentIndex =
+                    selectedRouteIndexRef.current;
+
+                  const candidates: Array<{
+                    route: any;
+                    index: number;
+                  }> =
+                    routes
+                      .map(
+                        (route: any, index: number) => ({
+                          route,
+                          index
+                        })
+                      )
+                      .filter(
+                        ({ index }: { route: any; index: number }) =>
+                          index !== currentIndex
+                      );
+
+                  /*
+                   * IMPORTANT: the popup must activate an alternative that
+                   * is already visible in the OSRM response. The previous
+                   * implementation filtered these candidates again with
+                   * roadAffectsActiveRoute(). That check is intentionally
+                   * NOT used here because the popup itself was generated
+                   * after the route-impact check and this second geometry
+                   * pass could incorrectly reject a valid OSRM alternative.
+                   *
+                   * The selected route is a real OSRM route, so activate it
+                   * immediately. A fresh route calculation is only used when
+                   * there is genuinely no second route in the current data.
+                   */
+                  const alternativeCandidates =
+                    candidates;
+
+                  if (alternativeCandidates.length > 0) {
+                    alternativeCandidates.sort(
+                      (a: { route: any; index: number }, b: { route: any; index: number }) =>
+                        Number(
+                          a.route?.duration ??
+                            Infinity
+                        ) -
+                        Number(
+                          b.route?.duration ??
+                            Infinity
+                        )
+                    );
+
+                    const selected =
+                      alternativeCandidates[0];
+
+                    const selectedPathPoints =
+                      extractRoutePoints(
+                        directionsData,
+                        selected.index
+                      );
+
+                    const renderableSelectedRoute = {
+                      ...selected.route,
+                      pathPoints:
+                        selectedPathPoints,
+                      routeIndex:
+                        selected.index
+                    };
+
+                    const nextDirectionsData = {
+                      ...directionsData,
+                      routes:
+                        directionsData.routes.map(
+                          (r: any, i: number) =>
+                            i === selected.index
+                              ? renderableSelectedRoute
+                              : r
+                        )
+                    };
+
+                    selectedRouteIndexRef.current =
+                      selected.index;
+
+                    setDirectionsData(
+                      nextDirectionsData
+                    );
+
+                    setSelectedRouteIndex(
+                      selected.index
+                    );
+
+                    setActiveRoute(
+                      renderableSelectedRoute
+                    );
+
+                    setRouteSwitched(
+                      selected.index !== 0
+                    );
+
+                    setShowRerouteModal(
+                      false
+                    );
+
+                    setToastBanner(
+                      affectedRoad
+                        ? `Alternate OSRM route activated. Avoid ${affectedRoad.name}.`
+                        : 'Alternate OSRM route activated.'
+                    );
+
+                    console.log(
+                      'GatiRaksha: Popup alternate route activated',
+                      {
+                        routeIndex: selected.index,
+                        route: selected.route,
+                        pathPoints:
+                          selected.route?.pathPoints?.length || 0
+                      }
+                    );
+
+                    return;
+                  }
+
+                  /*
+                   * Only fall back to a fresh OSRM calculation if the
+                   * existing response has no usable alternative.
+                   */
+                  const rerouted =
+                    await activateBestAlternativeRoute(
+                      affectedRoad
+                    );
 
                   setShowRerouteModal(
                     false
                   );
 
                   setToastBanner(
-                    alertRoadName
-                      ? `Alternate route activated. Avoid ${alertRoadName}.`
-                      : 'Alternate route activated.'
+                    rerouted
+                      ? affectedRoad
+                        ? `Alternate OSRM route activated. Avoid ${affectedRoad.name}.`
+                        : 'Alternate OSRM route activated.'
+                      : 'No safe OSRM alternative route is currently available.'
                   );
                 }}
                 className="flex-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-extrabold text-xs py-3 rounded-xl shadow-lg uppercase"

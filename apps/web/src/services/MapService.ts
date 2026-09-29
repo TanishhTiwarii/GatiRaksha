@@ -58,10 +58,11 @@ export class MapService {
       default:
         return {
           provider: 'OpenStreetMap',
-          tileUrl: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+          tileUrl: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
           attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
           maxZoom: 19
         };
+        
 
     }
   }
