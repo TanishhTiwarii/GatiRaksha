@@ -15,7 +15,7 @@ $$\text{MONITOR} \longrightarrow \text{DETECT} \longrightarrow \text{DECIDE} \lo
 
 ---
 
- Demo Credentials (Quick Hackathon Verification)
+ Demo Credentials (seeded demo accounts only — not production credentials)
 
 The system includes pre-seeded demo accounts with role-based access control (RBAC):
 
